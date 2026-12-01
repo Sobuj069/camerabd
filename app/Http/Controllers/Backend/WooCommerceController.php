@@ -1029,23 +1029,25 @@ class WooCommerceController extends Controller
                 ->find($invoice->id);
 
             $prevStatus = $lockedInvoice->order_status ?: 'Processing';
+            $wasAlreadyRestored = $lockedInvoice->invoiceItems->isNotEmpty() && $lockedInvoice->invoiceItems->every(function ($item) {
+                return !$item->product || (int)$item->product->is_service === 1 || (int)$item->is_return === 1;
+            });
 
             // Check if invoice items still need stock/return flag synchronization even if order_status was already set
             $needsReturnSync = false;
             if ($targetStatus === 'Returned') {
-                $hasUnreturnedItem = $lockedInvoice->invoiceItems->contains(function ($item) {
-                    return $item->product && (int)$item->product->is_service === 0 && (int)$item->is_return !== 1;
-                });
+                $hasUnreturnedItem = !$wasAlreadyRestored;
                 $needsReturnSync = ((int)$lockedInvoice->status !== 2) || $hasUnreturnedItem || $lockedInvoice->sale_type === 'WooCommerce';
             }
 
             // True duplicate only when both status AND stock/return flags are already synced
             if (strcasecmp($prevStatus, $targetStatus) === 0 && !$needsReturnSync) {
                 return [
-                    'status'         => 'duplicate',
-                    'invoice'        => $lockedInvoice,
-                    'prev_status'    => $prevStatus,
-                    'stock_restored' => false,
+                    'status'               => 'duplicate',
+                    'invoice'              => $lockedInvoice,
+                    'prev_status'          => $prevStatus,
+                    'stock_restored'       => false,
+                    'already_in_stock_was' => null,
                 ];
             }
 
@@ -1069,10 +1071,11 @@ class WooCommerceController extends Controller
             syncInvoiceStockForStatusChange($lockedInvoice, $targetStatus, $prevStatus);
 
             return [
-                'status'         => 'updated',
-                'invoice'        => $lockedInvoice->fresh(['customer', 'invoiceItems.product']),
-                'prev_status'    => $prevStatus,
-                'stock_restored' => ($targetStatus === 'Returned'),
+                'status'               => 'updated',
+                'invoice'              => $lockedInvoice->fresh(['customer', 'invoiceItems.product']),
+                'prev_status'          => $prevStatus,
+                'stock_restored'       => ($targetStatus === 'Returned' && !$wasAlreadyRestored),
+                'already_in_stock_was' => ($targetStatus === 'Returned' && $wasAlreadyRestored) ? $prevStatus : null,
             ];
         });
 
@@ -1143,9 +1146,10 @@ class WooCommerceController extends Controller
             'amount'         => (float)$invoice->total_amount,
             'prev_status'    => $prevStatus,
             'new_status'     => $targetStatus,
-            'items'          => $itemsSummary,
-            'stock_restored' => $result['stock_restored'],
-            'message'        => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
+            'items'                => $itemsSummary,
+            'stock_restored'       => $result['stock_restored'],
+            'already_in_stock_was' => $result['already_in_stock_was'] ?? null,
+            'message'              => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
             'time'           => date('h:i:s A'),
         ]);
     }

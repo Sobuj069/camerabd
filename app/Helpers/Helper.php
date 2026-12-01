@@ -359,17 +359,11 @@ if (!function_exists('returned_qty')) {
                 $query->where('branch_id', $targetBranch);
             }
 
-            // 2. Courier / Online Invoice Returns (Strictly genuinely Returned orders, NOT Cancelled orders)
+            // 2. Courier / Online Invoice Returns & Cancellations (Returned + Cancelled orders all come back as return stock)
             $courierQuery = InvoiceItem::where('product_id', $product->id)
                 ->whereHas('invoice', function ($iq) {
                     $iq->where(function($siq) {
                         $siq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
-                    })->where(function($cq) {
-                        // Exclude Cancelled/Failed orders from Sale Return count (until physically returned/scanned as Returned)
-                        $cq->whereNull('order_status')
-                           ->orWhereNotIn('order_status', ['Cancelled', 'cancelled', 'cancel', 'failed', 'canceled']);
-                    })->where(function($stq) {
-                        $stq->whereNull('status')->orWhere('status', '!=', 3);
                     });
                 })
                 ->where(function ($q) {
@@ -378,8 +372,9 @@ if (!function_exists('returned_qty')) {
                           $iq->whereIn('order_status', [
                               'Returned', 'returned', 'Return', 'return',
                               'Return to Origin', 'return_to_origin',
-                              'returned_by_merchant', 'returned_approval'
-                          ])->orWhere('status', 2);
+                              'returned_by_merchant', 'returned_approval',
+                              'Cancelled', 'cancelled', 'cancel', 'failed', 'canceled'
+                          ])->orWhereIn('status', [2, 3]);
                       });
                 })
                 ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($product) {

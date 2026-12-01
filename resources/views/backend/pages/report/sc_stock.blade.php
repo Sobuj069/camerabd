@@ -389,11 +389,6 @@
                                                         ->whereHas('invoice', function ($iq) {
                                                             $iq->where(function($siq) {
                                                                 $siq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
-                                                            })->where(function($cq) {
-                                                                $cq->whereNull('order_status')
-                                                                   ->orWhereNotIn('order_status', ['Cancelled', 'cancelled', 'cancel', 'failed', 'canceled']);
-                                                            })->where(function($stq) {
-                                                                $stq->whereNull('status')->orWhere('status', '!=', 3);
                                                             });
                                                         })
                                                         ->where(function ($q) {
@@ -402,8 +397,9 @@
                                                                   $iq->whereIn('order_status', [
                                                                       'Returned', 'returned', 'Return', 'return',
                                                                       'Return to Origin', 'return_to_origin',
-                                                                      'returned_by_merchant', 'returned_approval'
-                                                                  ])->orWhere('status', 2);
+                                                                      'returned_by_merchant', 'returned_approval',
+                                                                      'Cancelled', 'cancelled', 'cancel', 'failed', 'canceled'
+                                                                  ])->orWhereIn('status', [2, 3]);
                                                               });
                                                         })
                                                         ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($data) {

@@ -858,7 +858,12 @@ function appendHistoryRow(data, badgeText, badgeClass) {
         });
         itemsHtml = '<div class="mt-1">' + parts.join('') + '</div>';
     }
-    var stockBadge = data.stock_restored ? '<div class="mt-1"><span class="badge bg-success text-white" style="font-size:10px;"><i class="fa fa-check me-1"></i>Stock Restored</span></div>' : '';
+    var stockBadge = '';
+    if (data.stock_restored) {
+        stockBadge = '<div class="mt-1"><span class="badge bg-success text-white" style="font-size:10px;"><i class="fa fa-check me-1"></i>Stock Added</span></div>';
+    } else if (data.already_in_stock_was) {
+        stockBadge = '<div class="mt-1"><span class="badge bg-info text-white" style="font-size:10px;"><i class="fa fa-info-circle me-1"></i>Already in Stock (was ' + data.already_in_stock_was + ')</span></div>';
+    }
 
     var rowHtml = '<tr>' +
         '<td class="font-weight-bold text-purple">#' + data.invoice_no + cidHtml + '</td>' +
