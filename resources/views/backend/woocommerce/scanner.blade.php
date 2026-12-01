@@ -757,6 +757,9 @@ function stopCameraScanner() {
     }
 }
 
+var scanQueue = [];
+var isQueueRunning = false;
+
 function executeScan(barcode) {
     barcode = (barcode || '').replace(/[\r\n\t]/g, '').trim();
     if (!barcode) return;
@@ -764,13 +767,25 @@ function executeScan(barcode) {
     $('#barcodeInput').val('');
     $('#manualOverrideInput').val('');
 
+    scanQueue.push({ barcode: barcode, mode: currentMode });
+    processNextScanInQueue();
+}
+
+function processNextScanInQueue() {
+    if (isQueueRunning || scanQueue.length === 0) {
+        return;
+    }
+
+    isQueueRunning = true;
+    var job = scanQueue.shift();
+
     $.ajax({
         url: "{{ route('woocommerce.scanner.process') }}",
         type: "POST",
         data: {
             _token: "{{ csrf_token() }}",
-            barcode: barcode,
-            mode: currentMode
+            barcode: job.barcode,
+            mode: job.mode
         },
         success: function(res) {
             scanCounts.total++;
@@ -791,10 +806,10 @@ function executeScan(barcode) {
                 $('#statFailedScans').text(scanCounts.failed);
                 playSound('failed');
                 appendHistoryRow({
-                    invoice_no: barcode,
+                    invoice_no: job.barcode,
                     customer: 'Not Found',
                     prev_status: '-',
-                    new_status: currentMode.toUpperCase(),
+                    new_status: job.mode.toUpperCase(),
                     courier: '-',
                     amount: 0,
                     time: new Date().toLocaleTimeString()
@@ -808,17 +823,19 @@ function executeScan(barcode) {
             $('#statFailedScans').text(scanCounts.failed);
             playSound('failed');
             appendHistoryRow({
-                invoice_no: barcode,
+                invoice_no: job.barcode,
                 customer: 'Network Error',
                 prev_status: '-',
-                new_status: currentMode.toUpperCase(),
+                new_status: job.mode.toUpperCase(),
                 courier: '-',
                 amount: 0,
                 time: new Date().toLocaleTimeString()
             }, 'FAILED', 'sc-badge-danger');
         },
         complete: function() {
+            isQueueRunning = false;
             $('#barcodeInput').focus();
+            processNextScanInQueue();
         }
     });
 }
@@ -832,15 +849,26 @@ function appendHistoryRow(data, badgeText, badgeClass) {
 
     var cidHtml = (data.consignment_id && data.consignment_id !== '-') ? ('<br><span class="badge bg-secondary text-white" style="font-size: 10px; font-family: monospace;">CID: #' + data.consignment_id + '</span>') : '';
 
+    var itemsHtml = '';
+    if (Array.isArray(data.items) && data.items.length > 0) {
+        var parts = data.items.map(function(it) {
+            return '<span class="badge bg-light text-dark border me-1 mt-1" style="font-size:10px; font-weight:600;">' +
+                it.product_name + ' (x' + it.qty + ')' +
+            '</span>';
+        });
+        itemsHtml = '<div class="mt-1">' + parts.join('') + '</div>';
+    }
+    var stockBadge = data.stock_restored ? '<div class="mt-1"><span class="badge bg-success text-white" style="font-size:10px;"><i class="fa fa-check me-1"></i>Stock Restored</span></div>' : '';
+
     var rowHtml = '<tr>' +
         '<td class="font-weight-bold text-purple">#' + data.invoice_no + cidHtml + '</td>' +
-        '<td>' + (data.customer || '-') + (data.phone && data.phone !== '-' ? ('<br><small class="text-muted">' + data.phone + '</small>') : '') + '</td>' +
+        '<td>' + (data.customer || '-') + (data.phone && data.phone !== '-' ? ('<br><small class="text-muted">' + data.phone + '</small>') : '') + itemsHtml + '</td>' +
         '<td>' +
             '<div class="sc-transition">' +
                 '<span class="prev">' + prevSt + '</span>' +
                 '<i class="fa fa-arrow-right arrow small"></i>' +
                 '<span class="next">' + nextSt + '</span>' +
-            '</div>' +
+            '</div>' + stockBadge +
         '</td>' +
         '<td>' + (data.courier || 'Steadfast') + '</td>' +
         '<td>৳' + (data.amount ? Number(data.amount).toLocaleString() : '0') + '</td>' +
@@ -895,16 +923,19 @@ $(document).ready(function() {
     // Keep focus on barcode input
     $('#barcodeInput').focus();
 
-    var isProcessingScan = false;
+    var lastKeyTriggerTime = 0;
+    var lastKeyTriggerVal = '';
     function handleScanTrigger(inputElem) {
-        var val = $(inputElem).val();
-        if (val && !isProcessingScan) {
-            isProcessingScan = true;
-            executeScan(val);
-            setTimeout(function() {
-                isProcessingScan = false;
-            }, 300);
+        var val = ($(inputElem).val() || '').trim();
+        var now = Date.now();
+        // Prevent only duplicate keydown+keypress fire for the same single Enter press
+        if (!val || (val === lastKeyTriggerVal && (now - lastKeyTriggerTime) < 80)) {
+            return;
         }
+        lastKeyTriggerTime = now;
+        lastKeyTriggerVal = val;
+        $(inputElem).val('');
+        executeScan(val);
     }
 
     // Modern browsers and hardware scanners fire keydown for Enter

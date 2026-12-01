@@ -386,6 +386,16 @@
                                                     $courierRtnQuery = App\Models\InvoiceItem::where('product_id', $data->id)
                                                         ->whereNotNull('imei')
                                                         ->where('imei', '!=', '')
+                                                        ->whereHas('invoice', function ($iq) {
+                                                            $iq->where(function($siq) {
+                                                                $siq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
+                                                            })->where(function($cq) {
+                                                                $cq->whereNull('order_status')
+                                                                   ->orWhereNotIn('order_status', ['Cancelled', 'cancelled', 'cancel', 'failed', 'canceled']);
+                                                            })->where(function($stq) {
+                                                                $stq->whereNull('status')->orWhere('status', '!=', 3);
+                                                            });
+                                                        })
                                                         ->where(function ($q) {
                                                             $q->where('is_return', 1)
                                                               ->orWhereHas('invoice', function ($iq) {
@@ -396,15 +406,17 @@
                                                                   ])->orWhere('status', 2);
                                                               });
                                                         })
-                                                        ->whereDoesntHave('invoice.returns');
+                                                        ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($data) {
+                                                            $riq->where('product_id', $data->id);
+                                                        });
 
                                                     if ((int)$targetBranch === 2) {
                                                         $courierRtnQuery->where(function($q) {
-                                                            $q->whereIn('branch_id', [2, 1])
+                                                            $q->whereIn('branch_id', [2, 1, 0])
                                                               ->orWhereNull('branch_id');
                                                         })->whereHas('invoice', function($iq) {
                                                             $iq->where(function($biq) {
-                                                                $biq->whereIn('branch_id', [2, 1])
+                                                                $biq->whereIn('branch_id', [2, 1, 0])
                                                                     ->orWhereNull('branch_id');
                                                             });
                                                         });

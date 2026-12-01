@@ -59,16 +59,16 @@ class SteadfastWebhookController extends Controller
 
         if (!empty($rawStatus)) {
             $curStatus = strtolower(trim((string)$invoice->order_status));
-            // User requirement: RTS orders must remain in RTS until manually moved by user
-            if ($curStatus === 'rts') {
+            // Protect RTS and already-finalized Returned / Delivered orders from being reverted by delayed webhooks
+            if (in_array($curStatus, ['rts', 'returned', 'return', 'delivered', 'completed'])) {
                 if (!empty($consignmentId) && empty($invoice->consignment_id)) {
                     $invoice->consignment_id = $consignmentId;
                     $invoice->save();
                 }
-                Log::info("Steadfast Webhook: Invoice #{$invoice->invoice_no} is currently in RTS - automatic status change skipped.");
+                Log::info("Steadfast Webhook: Invoice #{$invoice->invoice_no} is currently in {$invoice->order_status} - automatic status change skipped.");
                 return response()->json([
                     'status'     => 200,
-                    'message'    => 'Invoice is in RTS status, automatic change skipped.',
+                    'message'    => "Invoice is in {$invoice->order_status} status, automatic change skipped.",
                     'invoice_id' => $invoice->id,
                     'status_set' => $invoice->order_status
                 ]);
@@ -78,11 +78,6 @@ class SteadfastWebhookController extends Controller
             $oldStatus    = $invoice->order_status;
 
             if ($mappedStatus !== $oldStatus) {
-                // Stock sync for cancellations or returns
-                if (function_exists('syncInvoiceStockForStatusChange')) {
-                    syncInvoiceStockForStatusChange($invoice, $mappedStatus, $oldStatus);
-                }
-
                 $invoice->order_status = $mappedStatus;
 
                 if (!empty($consignmentId) && empty($invoice->consignment_id)) {
@@ -99,6 +94,12 @@ class SteadfastWebhookController extends Controller
                 }
 
                 $invoice->save();
+
+                // Stock sync for cancellations or returns AFTER saving new status
+                if (function_exists('syncInvoiceStockForStatusChange')) {
+                    syncInvoiceStockForStatusChange($invoice, $mappedStatus, $oldStatus);
+                }
+
                 Log::info("Steadfast Webhook: Invoice #{$invoice->invoice_no} updated from '{$oldStatus}' to '{$mappedStatus}'");
             }
         }

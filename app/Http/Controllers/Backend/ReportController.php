@@ -2575,10 +2575,14 @@ class ReportController extends Controller
                         if ($mapped) {
                             $activeStatusMap[$inv->id] = $mapped;
                             $currentSt = strtolower(trim((string)$inv->order_status));
-                            // Protect RTS & Pre-dispatch: Never automatically move RTS orders to another status/tab
-                            if (!in_array($currentSt, ['rts', 'approved', 'processing']) && $inv->order_status !== $mapped) {
+                            // Protect RTS, Pre-dispatch, and Finalized Returned/Delivered/Cancelled orders from silent overwrite
+                            if (!in_array($currentSt, ['rts', 'approved', 'processing', 'returned', 'return', 'delivered', 'completed', 'cancelled', 'canceled']) && $inv->order_status !== $mapped) {
+                                $oldSt = $inv->order_status;
                                 $inv->order_status = $mapped;
                                 $inv->save();
+                                if (function_exists('syncInvoiceStockForStatusChange')) {
+                                    syncInvoiceStockForStatusChange($inv, $mapped, $oldSt);
+                                }
                             }
                         }
                     }

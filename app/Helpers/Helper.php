@@ -243,68 +243,50 @@ if (!function_exists('invoiced_qty')) {
     {
         if ($product->is_service == 0) {
             $userBranchId = auth()->user()?->branch_id ?? 1;
-            $filterBranchId = session('branch_filter_id', $userBranchId);
-            if (!$product->unit || $product->unit->related_unit == null) {
-                $query = InvoiceItem::whereHas('invoice', function($iq) {
-                    apply_active_invoice_stock_filter($iq);
-                })->where(function($iq2) {
-                    $iq2->whereNull('is_return')->orWhere('is_return', '!=', 1);
-                })->where('product_id', $product->id);
+            $filterBranchId = session('branch_filter_id', null);
+            $targetBranch = ($userBranchId == 1) ? $filterBranchId : $userBranchId;
 
-                $targetBranch = ($userBranchId == 1) ? $filterBranchId : $userBranchId;
-                if ((int)$targetBranch === 2) {
-                    $query->where(function($q) {
-                        $q->whereIn('branch_id', [2, 1])
-                          ->orWhereNull('branch_id');
-                    })->whereHas('invoice', function($iq) {
-                        $iq->where(function($biq) {
-                            $biq->whereIn('branch_id', [2, 1])
-                                ->orWhereNull('branch_id');
-                        });
+            $query = InvoiceItem::whereHas('invoice', function($iq) {
+                apply_active_invoice_stock_filter($iq);
+            })->where(function($iq2) {
+                $iq2->whereNull('is_return')->orWhere('is_return', '!=', 1);
+            })->where('product_id', $product->id);
+
+            if ((int)$targetBranch === 2) {
+                $query->where(function($q) {
+                    $q->whereIn('branch_id', [2, 1, 0])
+                      ->orWhereNull('branch_id');
+                })->whereHas('invoice', function($iq) {
+                    $iq->where(function($biq) {
+                        $biq->whereIn('branch_id', [2, 1, 0])
+                            ->orWhereNull('branch_id');
                     });
-                } elseif ($targetBranch) {
-                    $query->where(function($q) use ($targetBranch) {
-                        $q->where('branch_id', $targetBranch)
-                          ->orWhereHas('invoice', function($iq) use ($targetBranch) {
-                              $iq->where('branch_id', $targetBranch);
-                          });
-                    });
-                }
-                
-                $inv_stock = InvoiceItem::filterByFakeSale($query)->sum('actual_main');
+                });
+            } elseif ($targetBranch) {
+                $query->where(function($q) use ($targetBranch) {
+                    $q->where('branch_id', $targetBranch)
+                      ->orWhereHas('invoice', function($iq) use ($targetBranch) {
+                          $iq->where('branch_id', $targetBranch);
+                      });
+                });
+            }
+
+            if (!$product->unit || $product->unit->related_unit == null) {
+                $filteredItems = InvoiceItem::filterByFakeSale($query);
+                $inv_stock = $filteredItems->sum(function ($item) {
+                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : ($item->main_qty ?? 0));
+                });
                 $total_stock = $inv_stock;
                 $data['stock_qty'] = $total_stock . ' ' . ($product->unit->name ?? 'Pcs');
             } else {
                 //invoice
-                $query = InvoiceItem::whereHas('invoice', function($iq) {
-                    apply_active_invoice_stock_filter($iq);
-                })->where(function($iq2) {
-                    $iq2->whereNull('is_return')->orWhere('is_return', '!=', 1);
-                })->where('product_id', $product->id);
-
-                $targetBranch = ($userBranchId == 1) ? $filterBranchId : $userBranchId;
-                if ((int)$targetBranch === 2) {
-                    $query->where(function($q) {
-                        $q->whereIn('branch_id', [2, 1])
-                          ->orWhereNull('branch_id');
-                    })->whereHas('invoice', function($iq) {
-                        $iq->where(function($biq) {
-                            $biq->whereIn('branch_id', [2, 1])
-                                ->orWhereNull('branch_id');
-                        });
-                    });
-                } elseif ($targetBranch) {
-                    $query->where(function($q) use ($targetBranch) {
-                        $q->where('branch_id', $targetBranch)
-                          ->orWhereHas('invoice', function($iq) use ($targetBranch) {
-                              $iq->where('branch_id', $targetBranch);
-                          });
-                    });
-                }
-
                 $filteredItems = InvoiceItem::filterByFakeSale($query);
-                $inv_stock_main = $filteredItems->sum('actual_main');
-                $inv_total_sub = $filteredItems->sum('actual_sub');
+                $inv_stock_main = $filteredItems->sum(function ($item) {
+                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : ($item->main_qty ?? 0));
+                });
+                $inv_total_sub = $filteredItems->sum(function ($item) {
+                    return (float) ($item->actual_sub ?? $item->sub_qty ?? 0);
+                });
                 
                 $inv_total_main = (float)($inv_stock_main * $product->unit->related_value);
 
@@ -362,7 +344,7 @@ if (!function_exists('returned_qty')) {
     {
         if ($product->is_service == 0) {
             $userBranchId = auth()->user()?->branch_id ?? 1;
-            $filterBranchId = session('branch_filter_id', $userBranchId);
+            $filterBranchId = session('branch_filter_id', null);
             $targetBranch = ($userBranchId == 1) ? $filterBranchId : $userBranchId;
 
             // 1. POS / In-store Return Items
@@ -370,36 +352,47 @@ if (!function_exists('returned_qty')) {
                 ->where('product_id', $product->id);
 
             if ((int)$targetBranch === 2) {
-                $query->whereIn('branch_id', [2, 1]);
+                $query->where(function($q) {
+                    $q->whereIn('branch_id', [2, 1, 0])->orWhereNull('branch_id');
+                });
             } elseif ($targetBranch) {
                 $query->where('branch_id', $targetBranch);
             }
 
-            // 2. Courier / Online Invoice Returns
+            // 2. Courier / Online Invoice Returns (Strictly genuinely Returned orders, NOT Cancelled orders)
             $courierQuery = InvoiceItem::where('product_id', $product->id)
+                ->whereHas('invoice', function ($iq) {
+                    $iq->where(function($siq) {
+                        $siq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
+                    })->where(function($cq) {
+                        // Exclude Cancelled/Failed orders from Sale Return count (until physically returned/scanned as Returned)
+                        $cq->whereNull('order_status')
+                           ->orWhereNotIn('order_status', ['Cancelled', 'cancelled', 'cancel', 'failed', 'canceled']);
+                    })->where(function($stq) {
+                        $stq->whereNull('status')->orWhere('status', '!=', 3);
+                    });
+                })
                 ->where(function ($q) {
                     $q->where('is_return', 1)
                       ->orWhereHas('invoice', function ($iq) {
-                          $iq->where(function($siq) {
-                              $siq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
-                          })->where(function($oq) {
-                              $oq->whereIn('order_status', [
-                                  'Returned', 'returned', 'Return', 'return',
-                                  'Return to Origin', 'return_to_origin',
-                                  'returned_by_merchant', 'returned_approval'
-                              ])->orWhere('status', 2);
-                          });
+                          $iq->whereIn('order_status', [
+                              'Returned', 'returned', 'Return', 'return',
+                              'Return to Origin', 'return_to_origin',
+                              'returned_by_merchant', 'returned_approval'
+                          ])->orWhere('status', 2);
                       });
                 })
-                ->whereDoesntHave('invoice.returns');
+                ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($product) {
+                    $riq->where('product_id', $product->id);
+                });
 
             if ((int)$targetBranch === 2) {
                 $courierQuery->where(function($q) {
-                    $q->whereIn('branch_id', [2, 1])
+                    $q->whereIn('branch_id', [2, 1, 0])
                       ->orWhereNull('branch_id');
                 })->whereHas('invoice', function($iq) {
                     $iq->where(function($biq) {
-                        $biq->whereIn('branch_id', [2, 1])
+                        $biq->whereIn('branch_id', [2, 1, 0])
                             ->orWhereNull('branch_id');
                     });
                 });
@@ -414,16 +407,25 @@ if (!function_exists('returned_qty')) {
 
             if (!$product->unit || $product->unit->related_unit == null) {
                 $posStock = (float) ReturnItem::filterByFakeSale($query)->sum('main_qty');
-                $courierStock = (float) InvoiceItem::filterByFakeSale($courierQuery)->sum('main_qty');
+                $courierItems = InvoiceItem::filterByFakeSale($courierQuery);
+                $courierStock = (float) $courierItems->sum(function ($item) {
+                    return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                });
                 $total_stock = $posStock + $courierStock;
                 $data['stock_qty'] = $total_stock . ' ' . ($product->unit->name ?? 'Pcs');
             } else {
                 //return
-                $posMain = (float) ReturnItem::filterByFakeSale($query)->sum('main_qty');
-                $posSub  = (float) ReturnItem::filterByFakeSale($query)->sum('sub_qty');
+                $posItems = ReturnItem::filterByFakeSale($query);
+                $posMain = (float) $posItems->sum('main_qty');
+                $posSub  = (float) $posItems->sum('sub_qty');
 
-                $courierMain = (float) InvoiceItem::filterByFakeSale($courierQuery)->sum('main_qty');
-                $courierSub  = (float) InvoiceItem::filterByFakeSale($courierQuery)->sum('sub_qty');
+                $courierItems = InvoiceItem::filterByFakeSale($courierQuery);
+                $courierMain = (float) $courierItems->sum(function ($item) {
+                    return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                });
+                $courierSub = (float) $courierItems->sum(function ($item) {
+                    return (float) ($item->sub_qty ?? $item->actual_sub ?? 0);
+                });
 
                 $inv_stock_main = $posMain + $courierMain;
                 $inv_total_sub = $posSub + $courierSub;
@@ -2205,6 +2207,8 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
             ? $invoice->branch_id 
             : (($userBranchId && $userBranchId != 1) ? $userBranchId : 2);
 
+        $affectedProducts = [];
+
         // 1. Status changing TO Returned/Cancelled -> RESTORE STOCK (FIFO) + REACTIVATE IMEI
         if ($isNewReturnedOrCancelled) {
             if ($isNewReturned && (int)$invoice->status !== 2) {
@@ -2215,17 +2219,23 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
                 $invoice->saveQuietly();
             }
 
-            $items = \App\Models\InvoiceItem::where('invoice_id', $invoice->id)->get();
+            $items = \App\Models\InvoiceItem::with('product.unit')->where('invoice_id', $invoice->id)->get();
             foreach ($items as $item) {
                 if ($item->product && $item->product->is_service == 0) {
                     if ($item->is_return != 1) {
-                        $qty = (float)($item->main_qty ?? 1);
+                        $mainQty = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
+                        $subQty  = (float)($item->sub_qty ?? $item->actual_sub ?? 0);
+                        $factor  = ($item->product->unit && $item->product->unit->related_unit && $item->product->unit->related_value > 0)
+                            ? (float)$item->product->unit->related_value
+                            : 1.0;
+                        $qty = ($mainQty * $factor) + $subQty;
+
                         restoreToFIFO($item->product_id, $qty, $item->product_variation_id, $branchId);
                         $item->is_return = 1;
                         $item->save();
 
                         if (!empty($item->imei)) {
-                            $imeis = array_filter(array_map('trim', explode("\n", $item->imei)));
+                            $imeis = array_filter(array_map('trim', preg_split('/[\r\n,]+/', (string) $item->imei)));
                             if (!empty($imeis)) {
                                 \App\Models\SerialNumber::where('product_id', $item->product_id)
                                     ->whereIn('serial', $imeis)
@@ -2233,6 +2243,7 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
                             }
                         }
                     }
+                    $affectedProducts[$item->product_id] = $item->product;
                 }
             }
         }
@@ -2243,11 +2254,17 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
                 $invoice->saveQuietly();
             }
 
-            $items = \App\Models\InvoiceItem::where('invoice_id', $invoice->id)->get();
+            $items = \App\Models\InvoiceItem::with('product.unit')->where('invoice_id', $invoice->id)->get();
             foreach ($items as $item) {
                 if ($item->product && $item->product->is_service == 0) {
                     if ($item->is_return == 1) {
-                        $qty = (float)($item->main_qty ?? 1);
+                        $mainQty = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
+                        $subQty  = (float)($item->sub_qty ?? $item->actual_sub ?? 0);
+                        $factor  = ($item->product->unit && $item->product->unit->related_unit && $item->product->unit->related_value > 0)
+                            ? (float)$item->product->unit->related_value
+                            : 1.0;
+                        $qty = ($mainQty * $factor) + $subQty;
+
                         try {
                             reduceStockFIFO($item->product_id, $qty, $item->product_variation_id, $branchId);
                         } catch (\Exception $ex) {
@@ -2257,7 +2274,7 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
                         $item->save();
 
                         if (!empty($item->imei)) {
-                            $imeis = array_filter(array_map('trim', explode("\n", $item->imei)));
+                            $imeis = array_filter(array_map('trim', preg_split('/[\r\n,]+/', (string) $item->imei)));
                             if (!empty($imeis)) {
                                 \App\Models\SerialNumber::where('product_id', $item->product_id)
                                     ->whereIn('serial', $imeis)
@@ -2265,6 +2282,18 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
                             }
                         }
                     }
+                    $affectedProducts[$item->product_id] = $item->product;
+                }
+            }
+        }
+
+        // Keep PurchaseItem stock_qty aligned with ledger immediately
+        if (!empty($affectedProducts) && function_exists('sync_product_purchase_stock')) {
+            foreach ($affectedProducts as $prod) {
+                try {
+                    sync_product_purchase_stock($prod, $branchId);
+                } catch (\Throwable $t) {
+                    \Log::warning("Failed to sync purchase stock for Product #{$prod->id}: " . $t->getMessage());
                 }
             }
         }
@@ -3237,8 +3266,8 @@ if (!function_exists('syncInvoiceCourierStatusAndAutoPay')) {
         // 2. Fetch live status if consignment_id is present
         if (!empty($invoice->consignment_id)) {
             $curStatus = strtolower(trim((string)$invoice->order_status));
-            if ($curStatus === 'rts') {
-                return false; // Protect RTS orders from auto-move
+            if (in_array($curStatus, ['rts', 'returned', 'return', 'delivered', 'completed'])) {
+                return false; // Protect RTS, Returned, and Delivered orders from auto-move
             }
             $cType = strtolower(trim($invoice->courier_type ?? ''));
             $fetchedStatus = null;
@@ -3385,61 +3414,85 @@ if (!function_exists('findInvoiceForScan')) {
             $digitsOnly,
         ])));
 
-        // 4. Primary search query on invoices
-        $invoice = \App\Models\Invoice::with(['customer', 'invoiceItems.product'])
-            ->where(function ($q) use ($candidates, $noHash, $digitsOnly, $barcode) {
-                // Exact invoice number match
-                $q->whereIn('invoice_no', $candidates);
+        // 4. Tiered priority search so exact invoice/consignment matches NEVER collide with partial/older matches
+        $baseLoad = ['customer', 'invoiceItems.product'];
 
-                // Exact consignment ID match (with # or without #)
-                $q->orWhereIn('consignment_id', $candidates);
+        // Tier 1: Exact invoice_no match
+        $invoice = \App\Models\Invoice::with($baseLoad)
+            ->whereIn('invoice_no', $candidates)
+            ->orderBy('id', 'desc')
+            ->first();
 
-                // Partial consignment ID match
-                if (!empty($noHash) && strlen($noHash) >= 4) {
-                    $q->orWhere('consignment_id', 'LIKE', "%{$noHash}%");
-                }
-                if (!empty($digitsOnly) && strlen($digitsOnly) >= 5 && $digitsOnly !== $noHash) {
-                    $q->orWhere('consignment_id', 'LIKE', "%{$digitsOnly}%");
-                }
+        // Tier 2: Exact consignment_id match
+        if (!$invoice) {
+            $invoice = \App\Models\Invoice::with($baseLoad)
+                ->whereIn('consignment_id', $candidates)
+                ->orderBy('id', 'desc')
+                ->first();
+        }
 
-                // WooCommerce Order ID
-                if (!empty($digitsOnly)) {
-                    $q->orWhere('woocommerce_order_id', (int)$digitsOnly);
-                }
-                $q->orWhereIn('woocommerce_order_id', $candidates);
-
-                // Unique ID & Ref No
-                $q->orWhereIn('unique_id', $candidates);
-                $q->orWhereIn('ref_no', $candidates);
-                if (!empty($noHash) && strlen($noHash) >= 4) {
-                    $q->orWhere('ref_no', 'LIKE', "%{$noHash}%");
-                }
-
-                // Database ID (primary key) match if barcode is a simple number
-                if (is_numeric($noHash) && (int)$noHash > 0) {
-                    $q->orWhere('id', (int)$noHash);
-                }
-
-                // Customer Phone number match (full or partial >= 10 digits)
-                if (!empty($digitsOnly) && strlen($digitsOnly) >= 10) {
-                    $q->orWhereHas('customer', function ($cq) use ($digitsOnly) {
-                        $cq->where('phone', 'LIKE', "%{$digitsOnly}%");
-                    });
-                }
-
-                // Website Order match (order_no, phone, or customer_phone)
-                $q->orWhereHas('websiteOrder', function ($wq) use ($candidates, $noHash, $digitsOnly) {
-                    $wq->whereIn('order_no', $candidates);
-                    if (!empty($noHash) && strlen($noHash) >= 4) {
-                        $wq->orWhere('order_no', 'LIKE', "%{$noHash}%");
+        // Tier 3: Exact unique_id, ref_no, source_link, or woocommerce_order_id match
+        if (!$invoice) {
+            $invoice = \App\Models\Invoice::with($baseLoad)
+                ->where(function ($q) use ($candidates, $digitsOnly) {
+                    $q->whereIn('unique_id', $candidates)
+                      ->orWhereIn('ref_no', $candidates)
+                      ->orWhereIn('source_link', $candidates)
+                      ->orWhereIn('woocommerce_order_id', $candidates);
+                    if (!empty($digitsOnly) && strlen($digitsOnly) <= 10) {
+                        $q->orWhere('woocommerce_order_id', (int)$digitsOnly);
                     }
-                    if (!empty($digitsOnly) && strlen($digitsOnly) >= 10) {
+                })
+                ->orderBy('id', 'desc')
+                ->first();
+        }
+
+        // Tier 4: Exact websiteOrder.order_no match
+        if (!$invoice) {
+            $invoice = \App\Models\Invoice::with($baseLoad)
+                ->whereHas('websiteOrder', function ($wq) use ($candidates) {
+                    $wq->whereIn('order_no', $candidates);
+                })
+                ->orderBy('id', 'desc')
+                ->first();
+        }
+
+        // Tier 5: Exact Database Primary Key ID match (short purely numeric ID)
+        if (!$invoice && is_numeric($noHash) && (int)$noHash > 0 && strlen($noHash) <= 8) {
+            $invoice = \App\Models\Invoice::with($baseLoad)->find((int)$noHash);
+        }
+
+        // Tier 6: Partial LIKE match on consignment_id, ref_no, or websiteOrder.order_no (latest first)
+        if (!$invoice && !empty($noHash) && strlen($noHash) >= 4) {
+            $invoice = \App\Models\Invoice::with($baseLoad)
+                ->where(function ($q) use ($noHash, $digitsOnly) {
+                    $q->where('consignment_id', 'LIKE', "%{$noHash}%")
+                      ->orWhere('ref_no', 'LIKE', "%{$noHash}%");
+                    if (!empty($digitsOnly) && strlen($digitsOnly) >= 5 && $digitsOnly !== $noHash) {
+                        $q->orWhere('consignment_id', 'LIKE', "%{$digitsOnly}%");
+                    }
+                    $q->orWhereHas('websiteOrder', function ($wq) use ($noHash) {
+                        $wq->where('order_no', 'LIKE', "%{$noHash}%");
+                    });
+                })
+                ->orderBy('id', 'desc')
+                ->first();
+        }
+
+        // Tier 7: Customer phone match (>= 10 digits, latest first)
+        if (!$invoice && !empty($digitsOnly) && strlen($digitsOnly) >= 10) {
+            $invoice = \App\Models\Invoice::with($baseLoad)
+                ->where(function ($q) use ($digitsOnly) {
+                    $q->whereHas('customer', function ($cq) use ($digitsOnly) {
+                        $cq->where('phone', 'LIKE', "%{$digitsOnly}%");
+                    })->orWhereHas('websiteOrder', function ($wq) use ($digitsOnly) {
                         $wq->where('phone', 'LIKE', "%{$digitsOnly}%")
                            ->orWhere('customer_phone', 'LIKE', "%{$digitsOnly}%");
-                    }
-                });
-            })
-            ->first();
+                    });
+                })
+                ->orderBy('id', 'desc')
+                ->first();
+        }
 
         // 5. Fallback via WebsiteOrder directly if not linked via invoice relationship yet
         if (!$invoice && class_exists('\App\Models\WebsiteOrder')) {
@@ -3449,13 +3502,13 @@ if (!function_exists('findInvoiceForScan')) {
                     $wq->orWhere('order_no', 'LIKE', "%{$noHash}%");
                 }
                 if (!empty($digitsOnly) && strlen($digitsOnly) >= 10) {
-                    $wq->where('phone', 'LIKE', "%{$digitsOnly}%")
+                    $wq->orWhere('phone', 'LIKE', "%{$digitsOnly}%")
                        ->orWhere('customer_phone', 'LIKE', "%{$digitsOnly}%");
                 }
-            })->latest()->first();
+            })->latest('id')->first();
 
             if ($websiteOrder && !empty($websiteOrder->invoice_id)) {
-                $invoice = \App\Models\Invoice::with(['customer', 'invoiceItems.product'])->find($websiteOrder->invoice_id);
+                $invoice = \App\Models\Invoice::with($baseLoad)->find($websiteOrder->invoice_id);
             }
         }
 

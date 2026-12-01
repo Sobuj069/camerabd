@@ -1022,52 +1022,97 @@ class WooCommerceController extends Controller
             'rts'      => 'RTS',
         ];
         $targetStatus = $targetStatusMap[$mode] ?? 'Shipping';
-        $prevStatus = $invoice->order_status ?: 'Processing';
 
-        // Check if duplicate / already updated
-        if (strcasecmp($prevStatus, $targetStatus) === 0) {
+        $result = \Illuminate\Support\Facades\DB::transaction(function () use ($invoice, $targetStatus) {
+            $lockedInvoice = Invoice::with(['customer', 'invoiceItems.product.unit'])
+                ->lockForUpdate()
+                ->find($invoice->id);
+
+            $prevStatus = $lockedInvoice->order_status ?: 'Processing';
+
+            // Check if invoice items still need stock/return flag synchronization even if order_status was already set
+            $needsReturnSync = false;
+            if ($targetStatus === 'Returned') {
+                $hasUnreturnedItem = $lockedInvoice->invoiceItems->contains(function ($item) {
+                    return $item->product && (int)$item->product->is_service === 0 && (int)$item->is_return !== 1;
+                });
+                $needsReturnSync = ((int)$lockedInvoice->status !== 2) || $hasUnreturnedItem || $lockedInvoice->sale_type === 'WooCommerce';
+            }
+
+            // True duplicate only when both status AND stock/return flags are already synced
+            if (strcasecmp($prevStatus, $targetStatus) === 0 && !$needsReturnSync) {
+                return [
+                    'status'         => 'duplicate',
+                    'invoice'        => $lockedInvoice,
+                    'prev_status'    => $prevStatus,
+                    'stock_restored' => false,
+                ];
+            }
+
+            // Persist status/sale_type FIRST so any ledger sync sees the final DB state
+            $lockedInvoice->order_status = $targetStatus;
+            if (empty($lockedInvoice->sale_type) || $lockedInvoice->sale_type === 'WooCommerce') {
+                $lockedInvoice->sale_type = 'Online';
+            }
+
+            if ($targetStatus === 'Returned') {
+                $lockedInvoice->status = 2;
+            } elseif ($targetStatus === 'Shipping') {
+                $lockedInvoice->status = 1;
+            } elseif ($targetStatus === 'RTS') {
+                $lockedInvoice->status = 1;
+            }
+
+            $lockedInvoice->save();
+
+            // Synchronize inventory stock, is_return flags, IMEI serials, and PurchaseItem ledger
+            syncInvoiceStockForStatusChange($lockedInvoice, $targetStatus, $prevStatus);
+
+            return [
+                'status'         => 'updated',
+                'invoice'        => $lockedInvoice->fresh(['customer', 'invoiceItems.product']),
+                'prev_status'    => $prevStatus,
+                'stock_restored' => ($targetStatus === 'Returned'),
+            ];
+        });
+
+        $invoice = $result['invoice'];
+        $prevStatus = $result['prev_status'];
+
+        $itemsSummary = $invoice->invoiceItems->map(function ($it) {
+            $qty = (float)(($it->main_qty !== null && (float)$it->main_qty > 0) ? $it->main_qty : ($it->actual_main ?? 1));
+            return [
+                'product_id'   => $it->product_id,
+                'product_name' => $it->product?->name ?? 'Product #' . $it->product_id,
+                'qty'          => $qty,
+                'is_return'    => (int)$it->is_return,
+            ];
+        })->values()->toArray();
+
+        if ($result['status'] === 'duplicate') {
             return response()->json([
-                'success'     => true,
-                'status'      => 'duplicate',
-                'barcode'     => $barcode,
-                'invoice_no'  => $invoice->woocommerce_order_id ?: ($invoice->invoice_no ?: $invoice->id),
+                'success'        => true,
+                'status'         => 'duplicate',
+                'barcode'        => $barcode,
+                'invoice_no'     => $invoice->invoice_no ?: ($invoice->woocommerce_order_id ?: $invoice->id),
                 'consignment_id' => $invoice->consignment_id ?: '-',
-                'order_id'    => $invoice->id,
-                'customer'    => $invoice->customer->name ?? 'Customer',
-                'phone'       => $invoice->customer->phone ?? '-',
-                'courier'     => $invoice->courier_type ?: 'Steadfast',
-                'amount'      => (float)$invoice->total_amount,
-                'prev_status' => $prevStatus,
-                'new_status'  => $targetStatus,
-                'message'     => "Order #{$invoice->invoice_no} is ALREADY in {$targetStatus}!",
-                'time'        => date('h:i:s A'),
+                'order_id'       => $invoice->id,
+                'customer'       => $invoice->customer->name ?? 'Customer',
+                'phone'          => $invoice->customer->phone ?? '-',
+                'courier'        => $invoice->courier_type ?: 'Steadfast',
+                'amount'         => (float)$invoice->total_amount,
+                'prev_status'    => $prevStatus,
+                'new_status'     => $targetStatus,
+                'items'          => $itemsSummary,
+                'stock_restored' => false,
+                'message'        => "Order #{$invoice->invoice_no} is ALREADY in {$targetStatus}!",
+                'time'           => date('h:i:s A'),
             ]);
         }
 
-        // Synchronize inventory stock and IMEI serials on status change (e.g. Return restores stock, Shipping deducts)
-        syncInvoiceStockForStatusChange($invoice, $targetStatus, $prevStatus);
-
-        // Update invoice status
-        $invoice->order_status = $targetStatus;
-        if (empty($invoice->sale_type) || $invoice->sale_type === 'WooCommerce') {
-            $invoice->sale_type = 'Online';
-        }
-
-        if ($targetStatus === 'Returned') {
-            $invoice->status = 2;
-        } elseif ($targetStatus === 'Shipping') {
-            $invoice->status = 1;
-        } elseif ($targetStatus === 'RTS') {
-            $invoice->status = 1;
-        }
-
-        $invoice->save();
-
-        $wcOrderId = !empty($invoice->woocommerce_order_id)
-            ? (int)$invoice->woocommerce_order_id
-            : (int)preg_replace('/[^0-9]/', '', (string)($invoice->invoice_no ?: $invoice->unique_id));
-
-        if (!empty($wcOrderId)) {
+        // Only sync remotely with WooCommerce if this invoice actually came from WooCommerce
+        if (!empty($invoice->woocommerce_order_id)) {
+            $wcOrderId = (int)$invoice->woocommerce_order_id;
             $wcStatusMap = [
                 'Shipping' => 'processing',
                 'Returned' => 'refunded',
@@ -1086,20 +1131,22 @@ class WooCommerceController extends Controller
         }
 
         return response()->json([
-            'success'     => true,
-            'status'      => 'updated',
-            'barcode'     => $barcode,
-            'invoice_no'  => $invoice->woocommerce_order_id ?: ($invoice->invoice_no ?: $invoice->id),
+            'success'        => true,
+            'status'         => 'updated',
+            'barcode'        => $barcode,
+            'invoice_no'     => $invoice->invoice_no ?: ($invoice->woocommerce_order_id ?: $invoice->id),
             'consignment_id' => $invoice->consignment_id ?: '-',
-            'order_id'    => $invoice->id,
-            'customer'    => $invoice->customer->name ?? 'Customer',
-            'phone'       => $invoice->customer->phone ?? '-',
-            'courier'     => $invoice->courier_type ?: 'Steadfast',
-            'amount'      => (float)$invoice->total_amount,
-            'prev_status' => $prevStatus,
-            'new_status'  => $targetStatus,
-            'message'     => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
-            'time'        => date('h:i:s A'),
+            'order_id'       => $invoice->id,
+            'customer'       => $invoice->customer->name ?? 'Customer',
+            'phone'          => $invoice->customer->phone ?? '-',
+            'courier'        => $invoice->courier_type ?: 'Steadfast',
+            'amount'         => (float)$invoice->total_amount,
+            'prev_status'    => $prevStatus,
+            'new_status'     => $targetStatus,
+            'items'          => $itemsSummary,
+            'stock_restored' => $result['stock_restored'],
+            'message'        => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
+            'time'           => date('h:i:s A'),
         ]);
     }
 

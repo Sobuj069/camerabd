@@ -427,6 +427,10 @@ class InvoiceController extends Controller
                     $candidates = (clone $baseStatusQuery)
                         ->whereNotNull('consignment_id')
                         ->where('consignment_id', '!=', '')
+                        ->where(function($sq) {
+                            $sq->whereNull('order_status')
+                               ->orWhereNotIn('order_status', ['RTS', 'rts', 'Returned', 'returned', 'Return', 'return', 'Delivered', 'delivered', 'completed', 'Cancelled', 'cancelled']);
+                        })
                         ->where(function($q) {
                             $q->where('courier_type', 'like', '%stead%')
                               ->orWhereNull('courier_type')
@@ -462,11 +466,11 @@ class InvoiceController extends Controller
                                     $mapped = mapCourierStatus($stDeliveryStatus);
                                     if ($mapped && $mapped !== $cInv->order_status) {
                                         $curStatusNorm = strtolower(trim(str_replace(['_', '-'], ' ', $cInv->order_status ?? '')));
-                                        if ($curStatusNorm !== 'rts') {
+                                        if (!in_array($curStatusNorm, ['rts', 'returned', 'return', 'delivered', 'completed', 'cancelled', 'canceled'])) {
                                             $oldStatus = $cInv->order_status;
-                                            syncInvoiceStockForStatusChange($cInv, $mapped, $oldStatus);
                                             $cInv->order_status = $mapped;
                                             $cInv->save();
+                                            syncInvoiceStockForStatusChange($cInv, $mapped, $oldStatus);
                                             if (in_array(strtolower(trim($mapped)), ['delivered'])) {
                                                 if ($cInv->total_due > 0 && $cInv->status != 2) {
                                                     autoPayInvoiceDue($cInv);
@@ -739,11 +743,6 @@ class InvoiceController extends Controller
                     continue;
                 }
 
-                // Synchronize inventory stock and IMEI serials on status change
-                if (function_exists('syncInvoiceStockForStatusChange')) {
-                    syncInvoiceStockForStatusChange($inv, $status, $oldStatus);
-                }
-
                 // Note update if provided
                 if ($request->filled('note')) {
                     $trimmedNote = trim($request->input('note'));
@@ -763,7 +762,11 @@ class InvoiceController extends Controller
                         }
                     }
                     $inv->order_status = 'In Courier';
+                    $inv->status = 1;
                     $inv->save();
+                    if (function_exists('syncInvoiceStockForStatusChange')) {
+                        syncInvoiceStockForStatusChange($inv, 'In Courier', $oldStatus);
+                    }
                     $count++;
                     logActivity('Update Order Status', "Invoice #{$inv->invoice_no} status changed from '{$oldStatus}' to 'In Courier'", $inv);
                 } else {
@@ -777,6 +780,9 @@ class InvoiceController extends Controller
                     }
                     $inv->order_status = $status;
                     $inv->save();
+                    if (function_exists('syncInvoiceStockForStatusChange')) {
+                        syncInvoiceStockForStatusChange($inv, $status, $oldStatus);
+                    }
                     $count++;
                     logActivity('Update Order Status', "Invoice #{$inv->invoice_no} status changed from '{$oldStatus}' to '{$status}'", $inv);
                 }
@@ -3311,8 +3317,11 @@ class InvoiceController extends Controller
             }
 
             $curStatusNorm = strtolower(trim(str_replace(['_', '-'], ' ', $inv->order_status ?? '')));
-            // User requirement: RTS orders must NEVER automatically move to another tab until manually moved by user
+            // Protect RTS, and protect finalized Returned/Delivered orders from being reverted by bulk courier sync
             if ($curStatusNorm === 'rts') {
+                continue;
+            }
+            if (!$singleSync && in_array($curStatusNorm, ['returned', 'return', 'delivered', 'completed'])) {
                 continue;
             }
             $isPreDispatch = in_array($curStatusNorm, ['approved', 'processing']);
@@ -3415,9 +3424,6 @@ class InvoiceController extends Controller
         $oldStatus = $invoice->order_status;
         $newStatus = $request->new_status;
 
-        // Synchronize inventory stock and IMEI serials on status change
-        syncInvoiceStockForStatusChange($invoice, $newStatus, $oldStatus);
-
         if (in_array(strtolower(trim($newStatus)), ['in courier', 'in_courier']) && empty($invoice->consignment_id)) {
             $dispatchRes = $this->dispatchInvoiceToCourier($invoice);
             if (!$dispatchRes['success']) {
@@ -3426,6 +3432,9 @@ class InvoiceController extends Controller
                     'message' => $dispatchRes['message'],
                 ], 422);
             }
+            $invoice->order_status = 'In Courier';
+            $invoice->status = 1;
+            $invoice->save();
         } else {
             $normScanStatus = strtolower(trim((string)$newStatus));
             if (in_array($normScanStatus, ['returned', 'return', 'return to origin', 'return_to_origin', 'returned_by_merchant', 'returned_approval'])) {
@@ -3438,6 +3447,9 @@ class InvoiceController extends Controller
             $invoice->order_status = $newStatus;
             $invoice->save();
         }
+
+        // Synchronize inventory stock and IMEI serials AFTER saving new status so ledger sync sees final DB state
+        syncInvoiceStockForStatusChange($invoice, $invoice->order_status, $oldStatus);
 
         if (strtolower($newStatus) === 'delivered' && $invoice->total_due > 0 && $invoice->status != 2) {
             autoPayInvoiceDue($invoice);
