@@ -206,18 +206,11 @@ if (!function_exists('get_setting')) {
 if (!function_exists('apply_active_invoice_stock_filter')) {
     function apply_active_invoice_stock_filter($iq)
     {
+        // Only exclude unapproved WooCommerce draft imports.
+        // Cancel / Partial / Return order_status NEVER automatically changes stock —
+        // stock is ONLY restored when explicitly returned via Scan to Update (is_return / rtn_main) or POS Return.
         $iq->where(function ($sq) {
             $sq->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
-        })->where(function ($oq) {
-            $oq->whereNull('order_status')
-               ->orWhereNotIn('order_status', [
-                   'Returned', 'returned', 'Return', 'return',
-                   'Return to Origin', 'return_to_origin',
-                   'returned_by_merchant', 'returned_approval',
-                   'Cancelled', 'cancelled', 'failed', 'canceled'
-               ]);
-        })->where(function ($stq) {
-            $stq->whereNull('status')->orWhereNotIn('status', [2, 3]);
         });
 
         return $iq;
@@ -274,7 +267,12 @@ if (!function_exists('invoiced_qty')) {
             if (!$product->unit || $product->unit->related_unit == null) {
                 $filteredItems = InvoiceItem::filterByFakeSale($query);
                 $inv_stock = $filteredItems->sum(function ($item) {
-                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : ($item->main_qty ?? 0));
+                    $origMain = (float) ($item->main_qty ?? 0);
+                    $rtnMain  = (float) ($item->rtn_main ?? 0);
+                    if ($rtnMain > 0) {
+                        return max(0.0, $origMain - $rtnMain);
+                    }
+                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : $origMain);
                 });
                 $total_stock = $inv_stock;
                 $data['stock_qty'] = $total_stock . ' ' . ($product->unit->name ?? 'Pcs');
@@ -282,10 +280,20 @@ if (!function_exists('invoiced_qty')) {
                 //invoice
                 $filteredItems = InvoiceItem::filterByFakeSale($query);
                 $inv_stock_main = $filteredItems->sum(function ($item) {
-                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : ($item->main_qty ?? 0));
+                    $origMain = (float) ($item->main_qty ?? 0);
+                    $rtnMain  = (float) ($item->rtn_main ?? 0);
+                    if ($rtnMain > 0) {
+                        return max(0.0, $origMain - $rtnMain);
+                    }
+                    return (float) (($item->actual_main !== null && (float)$item->actual_main > 0) ? $item->actual_main : $origMain);
                 });
                 $inv_total_sub = $filteredItems->sum(function ($item) {
-                    return (float) ($item->actual_sub ?? $item->sub_qty ?? 0);
+                    $origSub = (float) ($item->sub_qty ?? 0);
+                    $rtnSub  = (float) ($item->rtn_sub ?? 0);
+                    if ($rtnSub > 0) {
+                        return max(0.0, $origSub - $rtnSub);
+                    }
+                    return (float) ($item->actual_sub ?? $origSub);
                 });
                 
                 $inv_total_main = (float)($inv_stock_main * $product->unit->related_value);
@@ -359,7 +367,8 @@ if (!function_exists('returned_qty')) {
                 $query->where('branch_id', $targetBranch);
             }
 
-            // 2. Courier / Online Invoice Returns & Cancellations (Returned + Cancelled orders all come back as return stock)
+            // 2. Explicitly returned items via Scan to Update / Manual Return ONLY (is_return = 1 OR rtn_main > 0).
+            // Never auto-counted from courier Cancel / Partial / Return order_status alone.
             $courierQuery = InvoiceItem::where('product_id', $product->id)
                 ->whereHas('invoice', function ($iq) {
                     $iq->where(function($siq) {
@@ -368,14 +377,8 @@ if (!function_exists('returned_qty')) {
                 })
                 ->where(function ($q) {
                     $q->where('is_return', 1)
-                      ->orWhereHas('invoice', function ($iq) {
-                          $iq->whereIn('order_status', [
-                              'Returned', 'returned', 'Return', 'return',
-                              'Return to Origin', 'return_to_origin',
-                              'returned_by_merchant', 'returned_approval',
-                              'Cancelled', 'cancelled', 'cancel', 'failed', 'canceled'
-                          ])->orWhereIn('status', [2, 3]);
-                      });
+                      ->orWhere('rtn_main', '>', 0)
+                      ->orWhere('rtn_sub', '>', 0);
                 })
                 ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($product) {
                     $riq->where('product_id', $product->id);
@@ -404,7 +407,13 @@ if (!function_exists('returned_qty')) {
                 $posStock = (float) ReturnItem::filterByFakeSale($query)->sum('main_qty');
                 $courierItems = InvoiceItem::filterByFakeSale($courierQuery);
                 $courierStock = (float) $courierItems->sum(function ($item) {
-                    return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                    if ((float)($item->rtn_main ?? 0) > 0) {
+                        return (float) $item->rtn_main;
+                    }
+                    if ((int)($item->is_return ?? 0) === 1) {
+                        return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                    }
+                    return 0.0;
                 });
                 $total_stock = $posStock + $courierStock;
                 $data['stock_qty'] = $total_stock . ' ' . ($product->unit->name ?? 'Pcs');
@@ -416,10 +425,22 @@ if (!function_exists('returned_qty')) {
 
                 $courierItems = InvoiceItem::filterByFakeSale($courierQuery);
                 $courierMain = (float) $courierItems->sum(function ($item) {
-                    return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                    if ((float)($item->rtn_main ?? 0) > 0) {
+                        return (float) $item->rtn_main;
+                    }
+                    if ((int)($item->is_return ?? 0) === 1) {
+                        return (float) (($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 0));
+                    }
+                    return 0.0;
                 });
                 $courierSub = (float) $courierItems->sum(function ($item) {
-                    return (float) ($item->sub_qty ?? $item->actual_sub ?? 0);
+                    if ((float)($item->rtn_sub ?? 0) > 0) {
+                        return (float) $item->rtn_sub;
+                    }
+                    if ((int)($item->is_return ?? 0) === 1) {
+                        return (float) ($item->sub_qty ?? $item->actual_sub ?? 0);
+                    }
+                    return 0.0;
                 });
 
                 $inv_stock_main = $posMain + $courierMain;
@@ -1059,11 +1080,11 @@ if (!function_exists('product_fake_stock_val')) {
         if ($branchId) {
             if ((int)$branchId === 2) {
                 $invQuery->where(function($q) {
-                    $q->whereIn('branch_id', [2, 1])
+                    $q->whereIn('branch_id', [2, 1, 0])
                       ->orWhereNull('branch_id');
                 })->whereHas('invoice', function($iq) {
                     $iq->where(function($biq) {
-                        $biq->whereIn('branch_id', [2, 1])
+                        $biq->whereIn('branch_id', [2, 1, 0])
                             ->orWhereNull('branch_id');
                     });
                 });
@@ -1077,12 +1098,24 @@ if (!function_exists('product_fake_stock_val')) {
 
         $allInvoices = $invQuery->get();
         $actualInvoiced = $allInvoices->sum(function ($item) use ($factor) {
-            return ($item->main_qty * $factor) + ($item->sub_qty ?? 0);
+            $remMain = ((float)($item->rtn_main ?? 0) > 0)
+                ? max(0.0, (float)($item->main_qty ?? 0) - (float)$item->rtn_main)
+                : (float)($item->actual_main ?? $item->main_qty ?? 0);
+            $remSub = ((float)($item->rtn_sub ?? 0) > 0)
+                ? max(0.0, (float)($item->sub_qty ?? 0) - (float)$item->rtn_sub)
+                : (float)($item->actual_sub ?? $item->sub_qty ?? 0);
+            return ($remMain * $factor) + $remSub;
         });
 
         $fakeInvoices = InvoiceItem::filterByFakeSale($allInvoices);
         $fakeInvoiced = $fakeInvoices->sum(function ($item) use ($factor) {
-            return ($item->main_qty * $factor) + ($item->sub_qty ?? 0);
+            $remMain = ((float)($item->rtn_main ?? 0) > 0)
+                ? max(0.0, (float)($item->main_qty ?? 0) - (float)$item->rtn_main)
+                : (float)($item->actual_main ?? $item->main_qty ?? 0);
+            $remSub = ((float)($item->rtn_sub ?? 0) > 0)
+                ? max(0.0, (float)($item->sub_qty ?? 0) - (float)$item->rtn_sub)
+                : (float)($item->actual_sub ?? $item->sub_qty ?? 0);
+            return ($remMain * $factor) + $remSub;
         });
 
         $allReturns = $retQuery->get();
@@ -2171,129 +2204,30 @@ function restoreToFIFO($productId, $qtyToRestore, $variationId = null, $branchId
 }
 
 /**
- * Synchronize inventory stock & IMEI status when an invoice order status changes
- * (Handles Returned, Cancelled, Shipping, RTS, Processing etc.)
+ * Synchronize linked WebsiteOrder status when an invoice order status changes.
+ * IMPORTANT BUSINESS RULE:
+ * Automatic status updates (Courier Cancel / Partial / Return / Webhook / Sync / Dropdown)
+ * MUST NEVER automatically add or modify inventory stock.
+ * Stock is ONLY restored via explicit Scan to Update (restoreInvoiceItemsViaScan) or POS Return.
  */
 if (!function_exists('syncInvoiceStockForStatusChange')) {
-    function syncInvoiceStockForStatusChange($invoice, $newStatus, $oldStatus = null)
+    function syncInvoiceStockForStatusChange($invoice, $newStatus, $oldStatus = null, $allowStockRestore = false)
     {
         if (!$invoice) return;
 
-        $oldStatus = $oldStatus ?: $invoice->order_status;
-        $normNew = strtolower(trim((string)$newStatus));
-        $normOld = strtolower(trim((string)$oldStatus));
-
-        $returnStatuses = [
-            'returned', 'return', 'return to origin', 'return_to_origin', 
-            'returned_by_merchant', 'returned_approval'
-        ];
-        $cancelStatuses = ['cancelled', 'cancel', 'failed', 'canceled'];
-
-        $isNewReturned = in_array($normNew, $returnStatuses);
-        $isNewCancelled = in_array($normNew, $cancelStatuses);
-        $isNewReturnedOrCancelled = $isNewReturned || $isNewCancelled;
-
-        $wasReturned = in_array($normOld, $returnStatuses);
-        $wasCancelled = in_array($normOld, $cancelStatuses);
-        $wasReturnedOrCancelled = $wasReturned || $wasCancelled;
-
-        $userBranchId = auth()->check() && auth()->user() ? auth()->user()->branch_id : 2;
-        $branchId = ($invoice->branch_id && $invoice->branch_id != 1) 
-            ? $invoice->branch_id 
-            : (($userBranchId && $userBranchId != 1) ? $userBranchId : 2);
-
-        $affectedProducts = [];
-
-        // 1. Status changing TO Returned/Cancelled -> RESTORE STOCK (FIFO) + REACTIVATE IMEI
-        if ($isNewReturnedOrCancelled) {
-            if ($isNewReturned && (int)$invoice->status !== 2) {
-                $invoice->status = 2;
-                $invoice->saveQuietly();
-            } elseif ($isNewCancelled && (int)$invoice->status !== 3) {
-                $invoice->status = 3;
-                $invoice->saveQuietly();
-            }
-
-            $items = \App\Models\InvoiceItem::with('product.unit')->where('invoice_id', $invoice->id)->get();
-            foreach ($items as $item) {
-                if ($item->product && $item->product->is_service == 0) {
-                    if ($item->is_return != 1) {
-                        $mainQty = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
-                        $subQty  = (float)($item->sub_qty ?? $item->actual_sub ?? 0);
-                        $factor  = ($item->product->unit && $item->product->unit->related_unit && $item->product->unit->related_value > 0)
-                            ? (float)$item->product->unit->related_value
-                            : 1.0;
-                        $qty = ($mainQty * $factor) + $subQty;
-
-                        restoreToFIFO($item->product_id, $qty, $item->product_variation_id, $branchId);
-                        $item->is_return = 1;
-                        $item->save();
-
-                        if (!empty($item->imei)) {
-                            $imeis = array_filter(array_map('trim', preg_split('/[\r\n,]+/', (string) $item->imei)));
-                            if (!empty($imeis)) {
-                                \App\Models\SerialNumber::where('product_id', $item->product_id)
-                                    ->whereIn('serial', $imeis)
-                                    ->update(['status' => 1]);
-                            }
-                        }
-                    }
-                    $affectedProducts[$item->product_id] = $item->product;
-                }
-            }
-        }
-        // 2. Status changing FROM Returned/Cancelled back to active status -> REDUCE STOCK (FIFO) + DEACTIVATE IMEI
-        elseif (!$isNewReturnedOrCancelled && $wasReturnedOrCancelled) {
-            if ($invoice->status == 2 || $invoice->status == 3) {
-                $invoice->status = 1;
-                $invoice->saveQuietly();
-            }
-
-            $items = \App\Models\InvoiceItem::with('product.unit')->where('invoice_id', $invoice->id)->get();
-            foreach ($items as $item) {
-                if ($item->product && $item->product->is_service == 0) {
-                    if ($item->is_return == 1) {
-                        $mainQty = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
-                        $subQty  = (float)($item->sub_qty ?? $item->actual_sub ?? 0);
-                        $factor  = ($item->product->unit && $item->product->unit->related_unit && $item->product->unit->related_value > 0)
-                            ? (float)$item->product->unit->related_value
-                            : 1.0;
-                        $qty = ($mainQty * $factor) + $subQty;
-
-                        try {
-                            reduceStockFIFO($item->product_id, $qty, $item->product_variation_id, $branchId);
-                        } catch (\Exception $ex) {
-                            \Log::warning("Stock re-deduction warning for Invoice #{$invoice->invoice_no}: " . $ex->getMessage());
-                        }
-                        $item->is_return = 0;
-                        $item->save();
-
-                        if (!empty($item->imei)) {
-                            $imeis = array_filter(array_map('trim', preg_split('/[\r\n,]+/', (string) $item->imei)));
-                            if (!empty($imeis)) {
-                                \App\Models\SerialNumber::where('product_id', $item->product_id)
-                                    ->whereIn('serial', $imeis)
-                                    ->update(['status' => 0]);
-                            }
-                        }
-                    }
-                    $affectedProducts[$item->product_id] = $item->product;
-                }
+        // Only restore stock when explicitly invoked from Scan to Update with $allowStockRestore = true
+        if ($allowStockRestore === true) {
+            $normNew = strtolower(trim((string)$newStatus));
+            $returnStatuses = [
+                'returned', 'return', 'return to origin', 'return_to_origin',
+                'returned_by_merchant', 'returned_approval'
+            ];
+            if (in_array($normNew, $returnStatuses)) {
+                restoreInvoiceItemsViaScan($invoice, null);
             }
         }
 
-        // Keep PurchaseItem stock_qty aligned with ledger immediately
-        if (!empty($affectedProducts) && function_exists('sync_product_purchase_stock')) {
-            foreach ($affectedProducts as $prod) {
-                try {
-                    sync_product_purchase_stock($prod, $branchId);
-                } catch (\Throwable $t) {
-                    \Log::warning("Failed to sync purchase stock for Product #{$prod->id}: " . $t->getMessage());
-                }
-            }
-        }
-
-        // 3. Sync linked WebsiteOrder status if applicable
+        // Sync linked WebsiteOrder status if applicable (does not modify inventory stock)
         try {
             $webOrder = null;
             if (!empty($invoice->source_link)) {
@@ -2315,6 +2249,145 @@ if (!function_exists('syncInvoiceStockForStatusChange')) {
         } catch (\Throwable $t) {
             \Log::warning("Failed to sync WebsiteOrder for Invoice #{$invoice->invoice_no}: " . $t->getMessage());
         }
+    }
+}
+
+/**
+ * Restore inventory stock ONLY for explicitly scanned / manually selected items in Scan to Update.
+ *
+ * @param \App\Models\Invoice $invoice
+ * @param array|null $selectedItems Null = full return of all remaining unreturned qty on invoice;
+ *                                  Array of [invoice_item_id => qty_to_return] = partial/specific return.
+ * @return array ['restored_count' => int, 'restored_qty_total' => float, 'restored_items' => array, 'all_returned' => bool]
+ */
+if (!function_exists('restoreInvoiceItemsViaScan')) {
+    function restoreInvoiceItemsViaScan($invoice, ?array $selectedItems = null): array
+    {
+        if (!$invoice) {
+            return [
+                'restored_count'     => 0,
+                'restored_qty_total' => 0.0,
+                'restored_items'     => [],
+                'all_returned'       => false,
+            ];
+        }
+
+        $userBranchId = auth()->check() && auth()->user() ? auth()->user()->branch_id : 2;
+        $branchId = ($invoice->branch_id && $invoice->branch_id != 1)
+            ? $invoice->branch_id
+            : (($userBranchId && $userBranchId != 1) ? $userBranchId : 2);
+
+        $items = \App\Models\InvoiceItem::with('product.unit')
+            ->where('invoice_id', $invoice->id)
+            ->get();
+
+        $affectedProducts = [];
+        $restoredItems = [];
+        $restoredQtyTotal = 0.0;
+
+        foreach ($items as $item) {
+            if (!$item->product || (int)$item->product->is_service === 1) {
+                continue;
+            }
+
+            $origMain = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
+            $origSub  = (float)($item->sub_qty ?? 0);
+            $prevRtnMain = (float)($item->rtn_main ?? 0);
+
+            // Handle legacy items already marked is_return = 1 without rtn_main populated
+            if ((int)$item->is_return === 1 && $prevRtnMain <= 0) {
+                $prevRtnMain = $origMain;
+            }
+
+            $remainingMain = max(0.0, $origMain - $prevRtnMain);
+
+            if ($selectedItems !== null) {
+                if (!array_key_exists($item->id, $selectedItems) && !array_key_exists((string)$item->id, $selectedItems)) {
+                    continue;
+                }
+                $requestedQty = (float)($selectedItems[$item->id] ?? $selectedItems[(string)$item->id] ?? 0);
+                if ($requestedQty <= 0) {
+                    continue;
+                }
+                $qtyToReturnMain = min($requestedQty, $remainingMain);
+            } else {
+                $qtyToReturnMain = $remainingMain;
+            }
+
+            if ($qtyToReturnMain <= 0) {
+                continue;
+            }
+
+            $factor = ($item->product->unit && $item->product->unit->related_unit && $item->product->unit->related_value > 0)
+                ? (float)$item->product->unit->related_value
+                : 1.0;
+
+            $newRtnMain = min($origMain, $prevRtnMain + $qtyToReturnMain);
+            $newActualMain = max(0.0, $origMain - $newRtnMain);
+            $isFullyReturned = ($newActualMain <= 0.0001);
+
+            $qtyToRestoreBase = ($qtyToReturnMain * $factor) + ($isFullyReturned && $origSub > 0 && (float)($item->rtn_sub ?? 0) <= 0 ? $origSub : 0.0);
+
+            restoreToFIFO($item->product_id, $qtyToRestoreBase, $item->product_variation_id, $branchId);
+
+            $item->rtn_main = $newRtnMain;
+            $item->actual_main = $newActualMain;
+            if ($isFullyReturned && $origSub > 0) {
+                $item->rtn_sub = $origSub;
+                $item->actual_sub = 0;
+            }
+            $item->is_return = $isFullyReturned ? 1 : 0;
+            $item->save();
+
+            // Reactivate IMEI serials (all if fully returned, or first N if partial)
+            if (!empty($item->imei)) {
+                $imeis = array_values(array_filter(array_map('trim', preg_split('/[\r\n,]+/', (string)$item->imei))));
+                if (!empty($imeis)) {
+                    $imeisToActivate = $isFullyReturned ? $imeis : array_slice($imeis, 0, (int)round($qtyToReturnMain));
+                    if (!empty($imeisToActivate)) {
+                        \App\Models\SerialNumber::where('product_id', $item->product_id)
+                            ->whereIn('serial', $imeisToActivate)
+                            ->update(['status' => 1]);
+                    }
+                }
+            }
+
+            $affectedProducts[$item->product_id] = $item->product;
+            $restoredQtyTotal += $qtyToReturnMain;
+            $restoredItems[] = [
+                'item_id'      => $item->id,
+                'product_id'   => $item->product_id,
+                'product_name' => $item->product->name,
+                'returned_now' => $qtyToReturnMain,
+                'total_returned' => $newRtnMain,
+                'sold_qty'     => $origMain,
+                'remaining'    => $newActualMain,
+                'is_return'    => (int)$item->is_return,
+            ];
+        }
+
+        // Check if ALL non-service items on this invoice are now completely returned
+        $freshItems = \App\Models\InvoiceItem::with('product')->where('invoice_id', $invoice->id)->get();
+        $nonServiceItems = $freshItems->filter(fn($it) => $it->product && (int)$it->product->is_service === 0);
+        $allReturned = $nonServiceItems->isNotEmpty() && $nonServiceItems->every(fn($it) => (int)$it->is_return === 1);
+
+        // Immediately sync PurchaseItem stock_qty with true ledger for all affected products
+        if (!empty($affectedProducts) && function_exists('sync_product_purchase_stock')) {
+            foreach ($affectedProducts as $prod) {
+                try {
+                    sync_product_purchase_stock($prod, $branchId);
+                } catch (\Throwable $t) {
+                    \Log::warning("Failed to sync purchase stock for Product #{$prod->id}: " . $t->getMessage());
+                }
+            }
+        }
+
+        return [
+            'restored_count'     => count($restoredItems),
+            'restored_qty_total' => $restoredQtyTotal,
+            'restored_items'     => $restoredItems,
+            'all_returned'       => $allReturned,
+        ];
     }
 }
 

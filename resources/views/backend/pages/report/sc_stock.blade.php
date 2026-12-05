@@ -329,12 +329,12 @@
                                                     $filterBranchId = session('branch_filter_id');
                                                     $targetBranch = ($userBranchId == 1) ? $filterBranchId : $userBranchId;
 
-                                                    // 1. Sold active IMEIs
+                                                    // 1. Sold active IMEIs (only items not explicitly returned)
                                                     $invQuery = App\Models\InvoiceItem::where('product_id', $data->id)
                                                         ->whereNotNull('imei')
                                                         ->where('imei', '!=', '')
                                                         ->whereHas('invoice', function ($q) {
-                                                            $q->whereNull('status')->orWhereNotIn('status', [2, 3]);
+                                                            $q->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce');
                                                         })
                                                         ->where(function ($q) {
                                                             $q->whereNull('is_return')->orWhere('is_return', '!=', 1);
@@ -393,14 +393,7 @@
                                                         })
                                                         ->where(function ($q) {
                                                             $q->where('is_return', 1)
-                                                              ->orWhereHas('invoice', function ($iq) {
-                                                                  $iq->whereIn('order_status', [
-                                                                      'Returned', 'returned', 'Return', 'return',
-                                                                      'Return to Origin', 'return_to_origin',
-                                                                      'returned_by_merchant', 'returned_approval',
-                                                                      'Cancelled', 'cancelled', 'cancel', 'failed', 'canceled'
-                                                                  ])->orWhereIn('status', [2, 3]);
-                                                              });
+                                                              ->orWhere('rtn_main', '>', 0);
                                                         })
                                                         ->whereDoesntHave('invoice.returns.returnItems', function ($riq) use ($data) {
                                                             $riq->where('product_id', $data->id);
@@ -690,11 +683,11 @@
 
                                                     $out = array_merge($allSoldImeis ?? [], $allReturnImeis ?? [], $allDamagedImeis ?? [], $allTransferOutImeis ?? [], $allAdjustOutImeis ?? []);
 
-                                                    // Absolutely ensure any IMEI sold on ANY active invoice (including online sales) is deducted
+                                                    // Absolutely ensure any IMEI sold on ANY active invoice (including online sales) is deducted unless explicitly returned
                                                     $allGlobalSoldImeis = App\Models\InvoiceItem::where('product_id', $data->id)
                                                         ->whereNotNull('imei')
                                                         ->where('imei', '!=', '')
-                                                        ->whereHas('invoice', fn($q) => $q->whereNull('status')->orWhere('status', '!=', 2))
+                                                        ->whereHas('invoice', fn($q) => $q->whereNull('sale_type')->orWhere('sale_type', '!=', 'WooCommerce'))
                                                         ->where(fn($q) => $q->whereNull('is_return')->orWhere('is_return', '!=', 1))
                                                         ->pluck('imei')
                                                         ->toArray();

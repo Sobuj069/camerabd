@@ -3505,8 +3505,9 @@ class InvoiceController extends Controller
             $invoice->save();
         }
 
-        // Synchronize inventory stock and IMEI serials AFTER saving new status so ledger sync sees final DB state
-        syncInvoiceStockForStatusChange($invoice, $invoice->order_status, $oldStatus);
+        // Synchronize inventory stock ONLY when explicitly returning via Scan to Update
+        $isExplicitReturn = in_array(strtolower(trim((string)$invoice->order_status)), ['returned', 'return', 'return to origin', 'return_to_origin', 'returned_by_merchant', 'returned_approval']);
+        syncInvoiceStockForStatusChange($invoice, $invoice->order_status, $oldStatus, $isExplicitReturn);
 
         if (strtolower($newStatus) === 'delivered' && $invoice->total_due > 0 && $invoice->status != 2) {
             autoPayInvoiceDue($invoice);

@@ -1029,24 +1029,28 @@ class WooCommerceController extends Controller
                 ->find($invoice->id);
 
             $prevStatus = $lockedInvoice->order_status ?: 'Processing';
-            $wasAlreadyRestored = $lockedInvoice->invoiceItems->isNotEmpty() && $lockedInvoice->invoiceItems->every(function ($item) {
-                return !$item->product || (int)$item->product->is_service === 1 || (int)$item->is_return === 1;
+
+            $hasRemainingUnreturned = $lockedInvoice->invoiceItems->contains(function ($item) {
+                if (!$item->product || (int)$item->product->is_service === 1) {
+                    return false;
+                }
+                if ((int)$item->is_return === 1) {
+                    return false;
+                }
+                $origMain = (float)(($item->main_qty !== null && (float)$item->main_qty > 0) ? $item->main_qty : ($item->actual_main ?? 1));
+                $rtnMain = (float)($item->rtn_main ?? 0);
+                return ($origMain - $rtnMain) > 0.0001;
             });
 
-            // Check if invoice items still need stock/return flag synchronization even if order_status was already set
-            $needsReturnSync = false;
-            if ($targetStatus === 'Returned') {
-                $hasUnreturnedItem = !$wasAlreadyRestored;
-                $needsReturnSync = ((int)$lockedInvoice->status !== 2) || $hasUnreturnedItem || $lockedInvoice->sale_type === 'WooCommerce';
-            }
-
-            // True duplicate only when both status AND stock/return flags are already synced
-            if (strcasecmp($prevStatus, $targetStatus) === 0 && !$needsReturnSync) {
+            // True duplicate only when status is already target AND (if Returned) zero unreturned qty remains
+            if (strcasecmp($prevStatus, $targetStatus) === 0 && ($targetStatus !== 'Returned' || !$hasRemainingUnreturned)) {
                 return [
                     'status'               => 'duplicate',
                     'invoice'              => $lockedInvoice,
                     'prev_status'          => $prevStatus,
                     'stock_restored'       => false,
+                    'restored_qty_total'   => 0,
+                    'restored_items'       => [],
                     'already_in_stock_was' => null,
                 ];
             }
@@ -1067,30 +1071,53 @@ class WooCommerceController extends Controller
 
             $lockedInvoice->save();
 
-            // Synchronize inventory stock, is_return flags, IMEI serials, and PurchaseItem ledger
-            syncInvoiceStockForStatusChange($lockedInvoice, $targetStatus, $prevStatus);
+            $restoreRes = [
+                'restored_count'     => 0,
+                'restored_qty_total' => 0.0,
+                'restored_items'     => [],
+                'all_returned'       => false,
+            ];
+
+            // ONLY add stock when explicitly scanned in Scan To Return mode
+            if ($targetStatus === 'Returned' && function_exists('restoreInvoiceItemsViaScan')) {
+                $restoreRes = restoreInvoiceItemsViaScan($lockedInvoice, null);
+            }
+
+            // Sync WebsiteOrder status (without touching stock again)
+            syncInvoiceStockForStatusChange($lockedInvoice, $targetStatus, $prevStatus, false);
 
             return [
                 'status'               => 'updated',
                 'invoice'              => $lockedInvoice->fresh(['customer', 'invoiceItems.product']),
                 'prev_status'          => $prevStatus,
-                'stock_restored'       => ($targetStatus === 'Returned' && !$wasAlreadyRestored),
-                'already_in_stock_was' => ($targetStatus === 'Returned' && $wasAlreadyRestored) ? $prevStatus : null,
+                'stock_restored'       => ($targetStatus === 'Returned' && $restoreRes['restored_qty_total'] > 0),
+                'restored_qty_total'   => $restoreRes['restored_qty_total'],
+                'restored_items'       => $restoreRes['restored_items'],
+                'already_in_stock_was' => ($targetStatus === 'Returned' && $restoreRes['restored_qty_total'] <= 0) ? $prevStatus : null,
             ];
         });
 
         $invoice = $result['invoice'];
         $prevStatus = $result['prev_status'];
 
-        $itemsSummary = $invoice->invoiceItems->map(function ($it) {
-            $qty = (float)(($it->main_qty !== null && (float)$it->main_qty > 0) ? $it->main_qty : ($it->actual_main ?? 1));
-            return [
-                'product_id'   => $it->product_id,
-                'product_name' => $it->product?->name ?? 'Product #' . $it->product_id,
-                'qty'          => $qty,
-                'is_return'    => (int)$it->is_return,
-            ];
-        })->values()->toArray();
+        $itemsSummary = !empty($result['restored_items'])
+            ? array_map(function ($it) {
+                return [
+                    'product_id'   => $it['product_id'],
+                    'product_name' => $it['product_name'],
+                    'qty'          => $it['returned_now'],
+                    'is_return'    => $it['is_return'],
+                ];
+            }, $result['restored_items'])
+            : $invoice->invoiceItems->map(function ($it) {
+                $qty = (float)(($it->main_qty !== null && (float)$it->main_qty > 0) ? $it->main_qty : ($it->actual_main ?? 1));
+                return [
+                    'product_id'   => $it->product_id,
+                    'product_name' => $it->product?->name ?? 'Product #' . $it->product_id,
+                    'qty'          => $qty,
+                    'is_return'    => (int)$it->is_return,
+                ];
+            })->values()->toArray();
 
         if ($result['status'] === 'duplicate') {
             return response()->json([
@@ -1108,7 +1135,8 @@ class WooCommerceController extends Controller
                 'new_status'     => $targetStatus,
                 'items'          => $itemsSummary,
                 'stock_restored' => false,
-                'message'        => "Order #{$invoice->invoice_no} is ALREADY in {$targetStatus}!",
+                'restored_qty'   => 0,
+                'message'        => "Order #{$invoice->invoice_no} is ALREADY returned & restored to stock!",
                 'time'           => date('h:i:s A'),
             ]);
         }
@@ -1134,22 +1162,217 @@ class WooCommerceController extends Controller
         }
 
         return response()->json([
+            'success'              => true,
+            'status'               => 'updated',
+            'barcode'              => $barcode,
+            'invoice_no'           => $invoice->invoice_no ?: ($invoice->woocommerce_order_id ?: $invoice->id),
+            'consignment_id'       => $invoice->consignment_id ?: '-',
+            'order_id'             => $invoice->id,
+            'customer'             => $invoice->customer->name ?? 'Customer',
+            'phone'                => $invoice->customer->phone ?? '-',
+            'courier'              => $invoice->courier_type ?: 'Steadfast',
+            'amount'               => (float)$invoice->total_amount,
+            'prev_status'          => $prevStatus,
+            'new_status'           => $targetStatus,
+            'items'                => $itemsSummary,
+            'stock_restored'       => $result['stock_restored'],
+            'restored_qty'         => $result['restored_qty_total'] ?? 0,
+            'already_in_stock_was' => $result['already_in_stock_was'] ?? null,
+            'message'              => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
+            'time'                 => date('h:i:s A'),
+        ]);
+    }
+
+    /**
+     * Inspect an invoice by barcode / invoice no / consignment ID for Manual or Partial Return selection
+     */
+    public function inspectScanInvoice(Request $request)
+    {
+        $barcode = trim((string)$request->query('barcode', $request->input('barcode', '')));
+        if (empty($barcode)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Please enter an Invoice Number, Consignment ID, or Barcode.',
+            ], 422);
+        }
+
+        $invoice = findInvoiceForScan($barcode);
+        if (!$invoice) {
+            return response()->json([
+                'success' => false,
+                'status'  => 'not_found',
+                'message' => "Order #{$barcode} not found in database.",
+            ]);
+        }
+
+        $invoice->load(['customer', 'invoiceItems.product']);
+
+        $items = [];
+        foreach ($invoice->invoiceItems as $it) {
+            if (!$it->product || (int)$it->product->is_service === 1) {
+                continue;
+            }
+            $soldQty = (float)(($it->main_qty !== null && (float)$it->main_qty > 0) ? $it->main_qty : ($it->actual_main ?? 1));
+            $returnedQty = (float)($it->rtn_main ?? 0);
+            if ((int)$it->is_return === 1 && $returnedQty <= 0) {
+                $returnedQty = $soldQty;
+            }
+            $remainingQty = max(0.0, $soldQty - $returnedQty);
+
+            $items[] = [
+                'item_id'       => $it->id,
+                'product_id'    => $it->product_id,
+                'product_name'  => $it->product->name,
+                'barcode'       => $it->product->barcode ?? '',
+                'sold_qty'      => $soldQty,
+                'returned_qty'  => $returnedQty,
+                'remaining_qty' => $remainingQty,
+                'is_return'     => (int)$it->is_return,
+            ];
+        }
+
+        return response()->json([
+            'success'        => true,
+            'invoice_id'     => $invoice->id,
+            'invoice_no'     => $invoice->invoice_no ?: ($invoice->woocommerce_order_id ?: $invoice->id),
+            'consignment_id' => $invoice->consignment_id ?: '-',
+            'customer'       => $invoice->customer->name ?? 'Customer',
+            'phone'          => $invoice->customer->phone ?? '-',
+            'courier'        => $invoice->courier_type ?: 'Steadfast',
+            'order_status'   => $invoice->order_status ?: 'Processing',
+            'amount'         => (float)$invoice->total_amount,
+            'items'          => $items,
+        ]);
+    }
+
+    /**
+     * Process Partial or Manual Product-Specific Return from Scan to Update
+     * Only the explicitly selected item quantities are restored to inventory stock.
+     */
+    public function processPartialScanReturn(Request $request)
+    {
+        $request->validate([
+            'invoice_id'       => 'required|integer|exists:invoices,id',
+            'items'            => 'required|array|min:1',
+            'items.*.item_id'  => 'required|integer',
+            'items.*.qty'      => 'required|numeric|min:0.01',
+        ]);
+
+        $selectedMap = [];
+        foreach ($request->input('items', []) as $row) {
+            $id = (int)($row['item_id'] ?? 0);
+            $qty = (float)($row['qty'] ?? 0);
+            if ($id > 0 && $qty > 0) {
+                $selectedMap[$id] = ($selectedMap[$id] ?? 0) + $qty;
+            }
+        }
+
+        if (empty($selectedMap)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Please select at least one product and quantity greater than 0.',
+            ], 422);
+        }
+
+        $result = \Illuminate\Support\Facades\DB::transaction(function () use ($request, $selectedMap) {
+            $lockedInvoice = Invoice::with(['customer', 'invoiceItems.product.unit'])
+                ->lockForUpdate()
+                ->findOrFail($request->invoice_id);
+
+            $prevStatus = $lockedInvoice->order_status ?: 'Processing';
+
+            if (empty($lockedInvoice->sale_type) || $lockedInvoice->sale_type === 'WooCommerce') {
+                $lockedInvoice->sale_type = 'Online';
+                $lockedInvoice->save();
+            }
+
+            $restoreRes = restoreInvoiceItemsViaScan($lockedInvoice, $selectedMap);
+
+            if ($restoreRes['restored_qty_total'] <= 0) {
+                return [
+                    'status'             => 'duplicate',
+                    'invoice'            => $lockedInvoice,
+                    'prev_status'        => $prevStatus,
+                    'new_status'         => $prevStatus,
+                    'stock_restored'     => false,
+                    'restored_qty_total' => 0,
+                    'restored_items'     => [],
+                ];
+            }
+
+            $newStatus = $restoreRes['all_returned'] ? 'Returned' : 'Partial';
+            $lockedInvoice->order_status = $newStatus;
+            $lockedInvoice->status = $restoreRes['all_returned'] ? 2 : 1;
+            $lockedInvoice->save();
+
+            syncInvoiceStockForStatusChange($lockedInvoice, $newStatus, $prevStatus, false);
+
+            return [
+                'status'             => 'updated',
+                'invoice'            => $lockedInvoice->fresh(['customer', 'invoiceItems.product']),
+                'prev_status'        => $prevStatus,
+                'new_status'         => $newStatus,
+                'stock_restored'     => true,
+                'restored_qty_total' => $restoreRes['restored_qty_total'],
+                'restored_items'     => $restoreRes['restored_items'],
+            ];
+        });
+
+        $invoice = $result['invoice'];
+        $itemsSummary = array_map(function ($it) {
+            return [
+                'product_id'   => $it['product_id'],
+                'product_name' => $it['product_name'],
+                'qty'          => $it['returned_now'],
+                'is_return'    => $it['is_return'],
+            ];
+        }, $result['restored_items']);
+
+        if ($result['status'] === 'duplicate') {
+            return response()->json([
+                'success'        => true,
+                'status'         => 'duplicate',
+                'invoice_no'     => $invoice->invoice_no ?: $invoice->id,
+                'consignment_id' => $invoice->consignment_id ?: '-',
+                'order_id'       => $invoice->id,
+                'customer'       => $invoice->customer->name ?? 'Customer',
+                'phone'          => $invoice->customer->phone ?? '-',
+                'courier'        => $invoice->courier_type ?: 'Steadfast',
+                'amount'         => (float)$invoice->total_amount,
+                'prev_status'    => $result['prev_status'],
+                'new_status'     => $result['new_status'],
+                'items'          => [],
+                'stock_restored' => false,
+                'restored_qty'   => 0,
+                'message'        => "Selected products on Order #{$invoice->invoice_no} were already returned!",
+                'time'           => date('h:i:s A'),
+            ]);
+        }
+
+        if (function_exists('logActivity')) {
+            logActivity(
+                'Scan To Return (Manual/Partial)',
+                "Invoice #{$invoice->invoice_no}: restored {$result['restored_qty_total']} pcs to stock (Status: {$result['new_status']})",
+                $invoice
+            );
+        }
+
+        return response()->json([
             'success'        => true,
             'status'         => 'updated',
-            'barcode'        => $barcode,
-            'invoice_no'     => $invoice->invoice_no ?: ($invoice->woocommerce_order_id ?: $invoice->id),
+            'invoice_no'     => $invoice->invoice_no ?: $invoice->id,
             'consignment_id' => $invoice->consignment_id ?: '-',
             'order_id'       => $invoice->id,
             'customer'       => $invoice->customer->name ?? 'Customer',
             'phone'          => $invoice->customer->phone ?? '-',
             'courier'        => $invoice->courier_type ?: 'Steadfast',
             'amount'         => (float)$invoice->total_amount,
-            'prev_status'    => $prevStatus,
-            'new_status'     => $targetStatus,
-            'items'                => $itemsSummary,
-            'stock_restored'       => $result['stock_restored'],
-            'already_in_stock_was' => $result['already_in_stock_was'] ?? null,
-            'message'              => "Order #{$invoice->invoice_no} successfully updated to {$targetStatus}!",
+            'prev_status'    => $result['prev_status'],
+            'new_status'     => $result['new_status'],
+            'items'          => $itemsSummary,
+            'stock_restored' => true,
+            'restored_qty'   => $result['restored_qty_total'],
+            'message'        => "Restored {$result['restored_qty_total']} pcs from Order #{$invoice->invoice_no} to stock!",
             'time'           => date('h:i:s A'),
         ]);
     }

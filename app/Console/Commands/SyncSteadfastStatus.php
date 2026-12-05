@@ -69,69 +69,16 @@ class SyncSteadfastStatus extends Command
             $normalizedStatus = strtolower(trim(str_replace(['-', '_'], ' ', $newStatus)));
 
             if (in_array($normalizedStatus, ['cancelled', 'returned', 'pickup cancel', 'pickup cancelled', 'failed', 'canceled'])) {
-                // Ensure we don't restore stock twice
-                if ($invoice->status == 2) {
-                    $this->info("Invoice #{$invoice->invoice_no} is already processed as Returned/Cancelled.");
-                    continue;
-                }
-
-                DB::transaction(function () use ($invoice, $mappedStatus) {
-                    $invoiceItems = InvoiceItem::where('invoice_id', $invoice->id)->get();
-
-                    foreach ($invoiceItems as $item) {
-                        $product = Product::with('unit')->find($item->product_id);
-
-                        if ($product && $product->is_service == 0) {
-                            if ($product->unit->related_unit == null) {
-                                $restoreQty = (float) $item->actual_main;
-                            } else {
-                                $main = (float) $item->actual_main * (float) $product->unit->related_value;
-                                $sub  = (float) ($item->actual_sub ?? 0);
-                                $restoreQty = $main + $sub;
-                            }
-
-                            // Restore stock using FIFO
-                            if ($restoreQty > 0) {
-                                restoreToFIFO($item->product_id, $restoreQty, $item->product_variation_id, $item->branch_id);
-                            }
-
-                            // Restore IMEI status back to available
-                            if ($item->imei) {
-                                $imeis = $this->parseImeis($item->imei);
-                                SerialNumber::where('product_id', $item->product_id)
-                                            ->whereIn('serial', array_map('trim', $imeis))
-                                            ->update(['status' => 1]);
-                            }
-                        }
-                    }
-
-                    // Transactions rollback
-                    $transactions = Transaction::where('invoice_id', $invoice->id)->get();
-                    $bankTransactions = BankTransaction::where('invoice_id', $invoice->id)->get();
-                    
-                    foreach ($transactions as $transaction) {
-                        if ($transaction->actual_pay_id != NULL) {
-                            $actualpay = ActualPayment::where('id', $transaction->actual_pay_id)->first();
-                            if ($actualpay) {
-                                $actualpay->amount -= $transaction->debit;
-                                $actualpay->amount <= 0 ? $actualpay->delete() : $actualpay->save();
-                            }
-                        }
-                        $transaction->delete();
-                    }
-                    
-                    foreach ($bankTransactions as $bank) {
-                        $bank->delete();
-                    }
-
-                    // Update the Invoice
+                // BUSINESS RULE: Never automatically restore stock or IMEIs on courier Cancel / Return / Partial!
+                // Only update order_status for courier tracking; stock is ONLY added when manually scanned in Scan to Update.
+                if ($invoice->order_status !== $mappedStatus) {
                     $invoice->update([
-                        'status' => 2,
                         'order_status' => $mappedStatus
                     ]);
-                });
-                
-                $this->info("Invoice #{$invoice->invoice_no} sync completed ($mappedStatus) & stock restored.");
+                    $this->info("Invoice #{$invoice->invoice_no} courier status synced to {$mappedStatus} (stock unchanged until manual Scan to Return).");
+                } else {
+                    $this->info("Invoice #{$invoice->invoice_no} is already {$mappedStatus}.");
+                }
             } else {
                 // Update to the latest status if not cancelled/returned
                 if ($invoice->order_status !== $mappedStatus) {

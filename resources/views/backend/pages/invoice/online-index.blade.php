@@ -687,10 +687,10 @@
                                     </a>
                                     <div class="dropdown-divider"></div>
                                     <a class="dropdown-item text-danger" href="javascript:void(0);" onclick="performBulkStatusChange('returned')">
-                                        <i class="feather icon-rotate-ccw mr-2"></i> Returned (Restores Stock to Inventory)
+                                        <i class="feather icon-rotate-ccw mr-2"></i> Returned (Status Only)
                                     </a>
                                     <a class="dropdown-item text-danger" href="javascript:void(0);" onclick="performBulkStatusChange('cancelled')">
-                                        <i class="feather icon-x-circle mr-2"></i> Cancelled (Restores Stock to Inventory)
+                                        <i class="feather icon-x-circle mr-2"></i> Cancelled (Status Only)
                                     </a>
                                 </div>
                             </div>
@@ -935,8 +935,10 @@
                                                     @if (env('APP_SC') == 'yes' && $item->product_variation)
                                                         <span class="text-muted">({{ $item->product_variation?->size?->size }}-{{ $item->product_variation?->color?->color }})</span>
                                                     @endif
-                                                    @if ($item->is_return == 1 && in_array(strtolower(trim($data->order_status ?? '')), ['returned', 'return', 'return to origin', 'return_to_origin', 'returned_by_merchant', 'returned_approval', 'pending_return']))
-                                                        <span class="badge bg-danger">Return</span>
+                                                    @if ($item->is_return == 1)
+                                                        <span class="badge bg-danger text-white">Return</span>
+                                                    @elseif ((float)($item->rtn_main ?? 0) > 0)
+                                                        <span class="badge bg-warning text-dark">Partial Return (x{{ (float)$item->rtn_main }})</span>
                                                     @endif
                                                 </div>
                                             @endforeach
@@ -1024,10 +1026,10 @@
                                                             <i class="feather icon-pie-chart text-teal mr-2"></i> Mark as Partial Delivered
                                                         </a>
                                                         <a class="dropdown-item text-danger" href="javascript:void(0);" onclick="changeSingleOrderStatus({{ $data->id }}, 'returned')">
-                                                            <i class="feather icon-rotate-ccw mr-2"></i> Mark as Returned (Restores Stock)
+                                                            <i class="feather icon-rotate-ccw mr-2"></i> Mark as Returned (Status Only)
                                                         </a>
                                                         <a class="dropdown-item text-danger" href="javascript:void(0);" onclick="changeSingleOrderStatus({{ $data->id }}, 'cancelled')">
-                                                            <i class="feather icon-x-circle mr-2"></i> Mark as Cancelled (Restores Stock)
+                                                            <i class="feather icon-x-circle mr-2"></i> Mark as Cancelled (Status Only)
                                                         </a>
                                                         <div class="dropdown-divider"></div>
                                                         @if (check_permission('invoice.edit'))
@@ -1850,7 +1852,7 @@
         function changeSingleOrderStatus(invoiceId, newStatus) {
             var warnMsg = "Are you sure you want to change this order status to '" + newStatus + "'?";
             if (newStatus === 'returned' || newStatus === 'cancelled') {
-                warnMsg += "\n\n⚠️ IMPORTANT: Marking as '" + newStatus.toUpperCase() + "' will automatically restore all product items back to your inventory stock (FIFO)!";
+                warnMsg += "\n\nNote: Changing status here does NOT automatically add stock back. Use 'Scan to Update' when products physically arrive to add stock.";
             } else if (newStatus === 'in_courier' || newStatus === 'all_in_courier') {
                 warnMsg = "Change order status to 'ALL IN COURIER'?\n\nIf this order has not been sent to courier yet, it will be automatically dispatched to Courier API (Steadfast/Pathao) and assigned a Consignment ID.";
             }

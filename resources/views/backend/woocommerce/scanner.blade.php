@@ -476,13 +476,20 @@ body:not(.dark-theme) .sc-mode-btn.active {
                 </div>
 
                 <!-- Input Type Switcher -->
-                <div class="sc-mode-btn-group">
-                    <button type="button" class="sc-mode-btn active" id="btnModeKeyboard" onclick="setScanInputMode('keyboard')">
-                        <i class="fa fa-keyboard"></i> Keyboard scanner
-                    </button>
-                    <button type="button" class="sc-mode-btn" id="btnModeCamera" onclick="setScanInputMode('camera')">
-                        <i class="fa fa-camera"></i> Use phone camera
-                    </button>
+                <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+                    <div class="sc-mode-btn-group mb-0">
+                        <button type="button" class="sc-mode-btn active" id="btnModeKeyboard" onclick="setScanInputMode('keyboard')">
+                            <i class="fa fa-keyboard"></i> Keyboard scanner
+                        </button>
+                        <button type="button" class="sc-mode-btn" id="btnModeCamera" onclick="setScanInputMode('camera')">
+                            <i class="fa fa-camera"></i> Use phone camera
+                        </button>
+                    </div>
+                    <div id="partialReturnToggleWrapper" style="{{ $mode === 'return' ? '' : 'display: none;' }}">
+                        <button type="button" class="sc-mode-btn" id="btnTogglePartialMode" onclick="togglePartialReturnMode()" title="Enable to select specific products/quantities per invoice (Partial Return)">
+                            <i class="fa fa-tasks"></i> <span id="partialModeBtnText">Partial / Select Products: OFF</span>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Camera Container (Hidden by default) -->
@@ -503,9 +510,12 @@ body:not(.dark-theme) .sc-mode-btn.active {
 
                 <!-- Manual Override Bar -->
                 <form id="manualScanForm" onsubmit="handleManualSubmit(event)">
-                    <div class="sc-manual-bar">
+                    <div class="sc-manual-bar flex-wrap">
                         <span class="sc-manual-label">MANUAL OVERRIDE:</span>
                         <input type="text" id="manualOverrideInput" class="sc-manual-input" placeholder="Enter invoice #, consignment ID, or phone manually...">
+                        <button type="button" class="sc-mode-btn" id="btnManualPartialInspect" style="{{ $mode === 'return' ? '' : 'display: none;' }}" onclick="openPartialReturnFromManual()" title="Select specific products & quantities to return">
+                            <i class="fa fa-list-check"></i> Select Products
+                        </button>
                         <button type="submit" class="sc-manual-btn">
                             <i class="fa fa-paper-plane"></i> Submit
                         </button>
@@ -615,6 +625,55 @@ body:not(.dark-theme) .sc-mode-btn.active {
     </div>
 </div>
 
+<!-- Partial / Specific Product Return Modal -->
+<div class="modal fade" id="partialReturnModal" tabindex="-1" aria-labelledby="partialReturnModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content" style="background: var(--sc-surface); border: 1px solid var(--sc-border); color: var(--sc-text-heading);">
+            <div class="modal-header" style="border-bottom-color: var(--sc-border);">
+                <div>
+                    <h5 class="modal-title font-weight-bold mb-0" id="partialReturnModalLabel">
+                        <i class="fa fa-undo text-purple me-2"></i> Select Returned Products & Quantity
+                    </h5>
+                    <small class="text-muted" id="prModalSubHeader">Invoice #</small>
+                </div>
+                <button type="button" class="btn-close close" data-bs-dismiss="modal" data-dismiss="modal" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+            <div class="modal-body" style="color: var(--sc-text-body);">
+                <input type="hidden" id="prInvoiceId" value="">
+                <div class="alert alert-info py-2 px-3 mb-3" style="font-size: 12.5px;">
+                    <i class="fa fa-info-circle me-1"></i>
+                    Only the checked products and entered quantities below will be added back to inventory stock.
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0" style="color: var(--sc-text-heading); border-color: var(--sc-border);">
+                        <thead>
+                            <tr style="background: var(--sc-surface-alt);">
+                                <th class="text-center" style="width: 45px;">
+                                    <input type="checkbox" id="prSelectAll" checked onchange="toggleAllPartialItems(this)">
+                                </th>
+                                <th>Product</th>
+                                <th class="text-center" style="width: 80px;">Sold</th>
+                                <th class="text-center" style="width: 95px;">Returned</th>
+                                <th class="text-center" style="width: 95px;">Remaining</th>
+                                <th class="text-center" style="width: 120px;">Return Now</th>
+                            </tr>
+                        </thead>
+                        <tbody id="prItemsTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="border-top-color: var(--sc-border);">
+                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" data-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-success btn-sm font-weight-bold px-3" id="btnConfirmPartialReturn" onclick="submitPartialReturn()">
+                    <i class="fa fa-check-circle me-1"></i> Confirm Return & Add to Stock
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Guide Modal -->
 <div class="modal fade" id="scannerGuideModal" tabindex="-1" aria-labelledby="scannerGuideModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
@@ -714,7 +773,165 @@ function switchScannerMode(mode) {
         'rts': 'Scan To RTS Scanner Input'
     };
     $('#currentModeHeader').text(titles[mode] || 'Scanner Input');
+
+    if (mode === 'return') {
+        $('#partialReturnToggleWrapper').show();
+        $('#btnManualPartialInspect').show();
+    } else {
+        $('#partialReturnToggleWrapper').hide();
+        $('#btnManualPartialInspect').hide();
+    }
+
     $('#barcodeInput').focus();
+}
+
+var isPartialReturnMode = false;
+function togglePartialReturnMode() {
+    isPartialReturnMode = !isPartialReturnMode;
+    if (isPartialReturnMode) {
+        $('#btnTogglePartialMode').addClass('active');
+        $('#partialModeBtnText').text('Partial / Select Products: ON');
+    } else {
+        $('#btnTogglePartialMode').removeClass('active');
+        $('#partialModeBtnText').text('Partial / Select Products: OFF');
+    }
+    $('#barcodeInput').focus();
+}
+
+function openPartialReturnFromManual() {
+    var val = ($('#manualOverrideInput').val() || $('#barcodeInput').val() || '').trim();
+    if (!val) {
+        alert('Please enter an Invoice Number or Consignment ID first.');
+        $('#manualOverrideInput').focus();
+        return;
+    }
+    inspectInvoiceForPartialReturn(val);
+}
+
+function inspectInvoiceForPartialReturn(barcode) {
+    $.ajax({
+        url: "{{ route('woocommerce.scanner.inspect') }}",
+        type: "GET",
+        data: { barcode: barcode },
+        success: function(res) {
+            if (!res.success) {
+                playSound('failed');
+                alert(res.message || ('Order #' + barcode + ' not found.'));
+                $('#barcodeInput').focus();
+                return;
+            }
+
+            $('#prInvoiceId').val(res.invoice_id);
+            $('#prModalSubHeader').text(
+                'Invoice #' + res.invoice_no + ' | Customer: ' + res.customer + ' (' + res.phone + ') | Current Status: ' + res.order_status
+            );
+
+            var html = '';
+            var hasSelectable = false;
+            (res.items || []).forEach(function(item) {
+                var rem = Number(item.remaining_qty || 0);
+                var disabled = rem <= 0 ? 'disabled' : '';
+                var checked = rem > 0 ? 'checked' : '';
+                if (rem > 0) hasSelectable = true;
+
+                html += '<tr>' +
+                    '<td class="text-center align-middle">' +
+                        '<input type="checkbox" class="pr-item-check" data-item-id="' + item.item_id + '" ' + checked + ' ' + disabled + '>' +
+                    '</td>' +
+                    '<td class="align-middle">' +
+                        '<div class="font-weight-bold">' + item.product_name + '</div>' +
+                        (item.barcode ? '<small class="text-muted">SKU: ' + item.barcode + '</small>' : '') +
+                    '</td>' +
+                    '<td class="text-center align-middle">' + item.sold_qty + '</td>' +
+                    '<td class="text-center align-middle">' + item.returned_qty + '</td>' +
+                    '<td class="text-center align-middle font-weight-bold ' + (rem > 0 ? 'text-warning' : 'text-success') + '">' + rem + '</td>' +
+                    '<td class="text-center align-middle">' +
+                        (rem > 0
+                            ? '<input type="number" class="form-control form-control-sm text-center pr-item-qty" data-item-id="' + item.item_id + '" value="' + rem + '" min="1" max="' + rem + '" step="1">'
+                            : '<span class="badge bg-success text-white">Done</span>') +
+                    '</td>' +
+                '</tr>';
+            });
+
+            if (!html) {
+                html = '<tr><td colspan="6" class="text-center text-muted py-3">No stockable products found on this invoice.</td></tr>';
+            }
+
+            $('#prItemsTbody').html(html);
+            $('#prSelectAll').prop('checked', hasSelectable);
+            $('#btnConfirmPartialReturn').prop('disabled', !hasSelectable);
+            $('#partialReturnModal').modal('show');
+        },
+        error: function() {
+            playSound('failed');
+            alert('Failed to fetch invoice items. Please try again.');
+        }
+    });
+}
+
+function toggleAllPartialItems(masterCb) {
+    $('#prItemsTbody .pr-item-check:not(:disabled)').prop('checked', $(masterCb).is(':checked'));
+}
+
+function submitPartialReturn() {
+    var invoiceId = $('#prInvoiceId').val();
+    var selectedItems = [];
+
+    $('#prItemsTbody .pr-item-check:checked').each(function() {
+        var itemId = $(this).data('item-id');
+        var qtyInput = $('#prItemsTbody .pr-item-qty[data-item-id="' + itemId + '"]');
+        var qty = parseFloat(qtyInput.val() || 0);
+        if (qty > 0) {
+            selectedItems.push({ item_id: itemId, qty: qty });
+        }
+    });
+
+    if (selectedItems.length === 0) {
+        alert('Please select at least one product with quantity > 0.');
+        return;
+    }
+
+    var $btn = $('#btnConfirmPartialReturn');
+    $btn.prop('disabled', true).html('<i class="fa fa-spinner fa-spin me-1"></i> Saving...');
+
+    $.ajax({
+        url: "{{ route('woocommerce.scanner.partialReturn') }}",
+        type: "POST",
+        data: {
+            _token: "{{ csrf_token() }}",
+            invoice_id: invoiceId,
+            items: selectedItems
+        },
+        success: function(res) {
+            $('#partialReturnModal').modal('hide');
+            $('#manualOverrideInput').val('');
+            $('#barcodeInput').val('');
+
+            scanCounts.total++;
+            $('#statTotalScans').text(scanCounts.total);
+
+            if (res.status === 'updated') {
+                scanCounts.success++;
+                $('#statSuccessfulScans').text(scanCounts.success);
+                playSound('success');
+                appendHistoryRow(res, 'SUCCESSFUL', 'sc-badge-success');
+            } else {
+                scanCounts.duplicate++;
+                $('#statDuplicateScans').text(scanCounts.duplicate);
+                playSound('duplicate');
+                appendHistoryRow(res, 'DUPLICATE', 'sc-badge-warning');
+            }
+        },
+        error: function(xhr) {
+            playSound('failed');
+            var msg = (xhr.responseJSON && xhr.responseJSON.message) ? xhr.responseJSON.message : 'Failed to process partial return.';
+            alert(msg);
+        },
+        complete: function() {
+            $btn.prop('disabled', false).html('<i class="fa fa-check-circle me-1"></i> Confirm Return & Add to Stock');
+            $('#barcodeInput').focus();
+        }
+    });
 }
 
 function setScanInputMode(mode) {
@@ -766,6 +983,11 @@ function executeScan(barcode) {
 
     $('#barcodeInput').val('');
     $('#manualOverrideInput').val('');
+
+    if (currentMode === 'return' && isPartialReturnMode) {
+        inspectInvoiceForPartialReturn(barcode);
+        return;
+    }
 
     scanQueue.push({ barcode: barcode, mode: currentMode });
     processNextScanInQueue();
@@ -860,9 +1082,10 @@ function appendHistoryRow(data, badgeText, badgeClass) {
     }
     var stockBadge = '';
     if (data.stock_restored) {
-        stockBadge = '<div class="mt-1"><span class="badge bg-success text-white" style="font-size:10px;"><i class="fa fa-check me-1"></i>Stock Added</span></div>';
+        var addedQtyLabel = (data.restored_qty && Number(data.restored_qty) > 0) ? (' (+' + data.restored_qty + ' pcs)') : '';
+        stockBadge = '<div class="mt-1"><span class="badge bg-success text-white" style="font-size:10px;"><i class="fa fa-check me-1"></i>Stock Added' + addedQtyLabel + '</span></div>';
     } else if (data.already_in_stock_was) {
-        stockBadge = '<div class="mt-1"><span class="badge bg-info text-white" style="font-size:10px;"><i class="fa fa-info-circle me-1"></i>Already in Stock (was ' + data.already_in_stock_was + ')</span></div>';
+        stockBadge = '<div class="mt-1"><span class="badge bg-info text-white" style="font-size:10px;"><i class="fa fa-info-circle me-1"></i>Already Restored</span></div>';
     }
 
     var rowHtml = '<tr>' +

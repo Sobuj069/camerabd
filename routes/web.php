@@ -655,6 +655,8 @@ Route::middleware(['auth:sanctum', config('jetstream.auth_session'), 'verified',
         Route::get('/woocommerce/products/search-query', 'ajaxProductSearch')->name('woocommerce.products.ajaxSearch');
         Route::get('/woocommerce/scanner', 'scannerView')->name('woocommerce.scanner');
         Route::post('/woocommerce/scanner/process', 'processScan')->name('woocommerce.scanner.process');
+        Route::get('/woocommerce/scanner/inspect', 'inspectScanInvoice')->name('woocommerce.scanner.inspect');
+        Route::post('/woocommerce/scanner/partial-return', 'processPartialScanReturn')->name('woocommerce.scanner.partialReturn');
         Route::get('/woocommerce/orders/search', 'searchOrdersView')->name('woocommerce.search');
         Route::get('/woocommerce/orders/search-list', 'searchOrdersView')->name('woocommerce.orders.search');
         Route::get('/woocommerce/orders/search-ajax', 'searchOrdersAjax')->name('woocommerce.search.ajax');
