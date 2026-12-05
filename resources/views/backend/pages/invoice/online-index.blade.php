@@ -580,18 +580,20 @@
                         @php
                             $customers = App\Models\Customer::get();
                             $products = App\Models\Product::get();
+                            $categories = $allCategory ?? App\Models\Category::orderBy('name', 'asc')->get();
+                            $suppliers = $allSupplier ?? App\Models\Supplier::orderBy('name', 'asc')->get();
                         @endphp
                         <div class="row align-items-center mb-3">
-                            <div class="col-xl-2 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
                                 <input type="date" class="form-control" name="startDate" value="{{ $startDate }}" placeholder="mm/dd/yyyy" style="height: 38px;" />
                             </div>
-                            <div class="col-xl-2 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
                                 <input type="date" class="form-control" name="endDate" value="{{ $endDate }}" placeholder="mm/dd/yyyy" style="height: 38px;" />
                             </div>
-                            <div class="col-xl-1 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
                                 <input type="text" class="form-control" name="invoice_no" value="{{ $invoice_no ?? '' }}" placeholder="Invoice No" style="height: 38px;" />
                             </div>
-                            <div class="col-xl-2 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
                                 <select name="product_id" class="form-control select2" style="height: 38px;">
                                     <option value="">Select Product</option>
                                     @foreach ($products as $item)
@@ -601,7 +603,27 @@
                                     @endforeach
                                 </select>
                             </div>
-                            <div class="col-xl-2 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
+                                <select name="category_id" class="form-control select2" style="height: 38px;">
+                                    <option value="">Select Category</option>
+                                    @foreach ($categories as $cat)
+                                        <option value="{{ $cat->id }}" {{ ($category_id ?? '') == $cat->id ? 'selected' : '' }}>
+                                            {{ $cat->name }}
+                                        </option>
+                                    @endforeach
+                                </select>
+                            </div>
+                            <div class="col-xl-2 col-lg-3 col-md-4 col-sm-6 mb-2">
+                                <select name="supplier_id" class="form-control select2" style="height: 38px;">
+                                    <option value="">Select Supplier</option>
+                                    @foreach ($suppliers as $sup)
+                                        <option value="{{ $sup->id }}" {{ ($supplier_id ?? '') == $sup->id ? 'selected' : '' }}>
+                                            {{ $sup->name }}
+                                        </option>
+                                    @endforeach
+                                </select>
+                            </div>
+                            <div class="col-xl-3 col-lg-4 col-md-4 col-sm-6 mb-2">
                                 <select name="customer_id" class="form-control select2" style="height: 38px;">
                                     <option value="">Select Customer</option>
                                     @foreach ($customers as $item)
@@ -611,17 +633,20 @@
                                     @endforeach
                                 </select>
                             </div>
-                            <div class="col-xl-2 col-lg-2 col-md-3 col-sm-6 mb-2">
+                            <div class="col-xl-3 col-lg-4 col-md-4 col-sm-6 mb-2">
                                 <select name="order_source" class="form-control" style="height: 38px; font-weight: 600; border-radius: 4px;">
                                     <option value="all" {{ ($order_source ?? 'all') == 'all' ? 'selected' : '' }}>All (Website + Manual)</option>
                                     <option value="website" {{ ($order_source ?? '') == 'website' ? 'selected' : '' }}>Website Orders</option>
                                     <option value="manual" {{ ($order_source ?? '') == 'manual' ? 'selected' : '' }}>Manual Orders (Online POS)</option>
                                 </select>
                             </div>
-                            <div class="col-xl-1 col-lg-1 col-md-3 col-sm-6 mb-2">
-                                <button type="submit" class="btn btn-primary btn-block font-weight-bold" style="height: 38px;">
+                            <div class="col-xl-2 col-lg-4 col-md-4 col-sm-12 mb-2 d-flex" style="gap: 6px;">
+                                <button type="submit" class="btn btn-primary font-weight-bold flex-fill" style="height: 38px;">
                                     Search
                                 </button>
+                                <a href="{{ route('invoice.online.sale', ['status' => $curStatus]) }}" class="btn btn-secondary font-weight-bold d-flex align-items-center justify-content-center" style="height: 38px; padding: 0 12px;" title="Reset Filters">
+                                    Reset
+                                </a>
                             </div>
                         </div>
 
@@ -723,6 +748,8 @@
                                     <input type="hidden" name="endDate" value="{{ $endDate }}">
                                     <input type="hidden" name="customer_id" value="{{ $customer_id }}">
                                     <input type="hidden" name="product_id" value="{{ $product_id }}">
+                                    <input type="hidden" name="category_id" value="{{ $category_id ?? '' }}">
+                                    <input type="hidden" name="supplier_id" value="{{ $supplier_id ?? '' }}">
                                     <input type="hidden" name="platform_id" value="{{ $platform_id }}">
                                     <input type="hidden" name="order_source" value="{{ $order_source ?? 'all' }}">
                                     <input type="hidden" name="invoice_no" value="{{ $invoice_no ?? '' }}">
@@ -1652,7 +1679,7 @@
             }
 
             if (isSelectAllPagesActive) {
-                var printUrl = `{{ route('invoice.bulk-print') }}?select_all_pages=1&filter_status={{ urlencode($curStatus) }}&startDate={{ urlencode($startDate ?? '') }}&endDate={{ urlencode($endDate ?? '') }}&customer_id={{ urlencode($customer_id ?? '') }}&product_id={{ urlencode($product_id ?? '') }}&order_source={{ urlencode($order_source ?? 'all') }}&platform_id={{ urlencode($platform_id ?? '') }}&invoice_no={{ urlencode($invoice_no ?? '') }}&barcode={{ urlencode($barcode ?? ($invoice_no ?? '')) }}`;
+                var printUrl = `{{ route('invoice.bulk-print') }}?select_all_pages=1&filter_status={{ urlencode($curStatus) }}&startDate={{ urlencode($startDate ?? '') }}&endDate={{ urlencode($endDate ?? '') }}&customer_id={{ urlencode($customer_id ?? '') }}&product_id={{ urlencode($product_id ?? '') }}&category_id={{ urlencode($category_id ?? '') }}&supplier_id={{ urlencode($supplier_id ?? '') }}&order_source={{ urlencode($order_source ?? 'all') }}&platform_id={{ urlencode($platform_id ?? '') }}&invoice_no={{ urlencode($invoice_no ?? '') }}&barcode={{ urlencode($barcode ?? ($invoice_no ?? '')) }}`;
                 window.open(printUrl, '_blank');
                 return;
             }
@@ -1897,6 +1924,8 @@
                 endDate: '{{ $endDate }}',
                 customer_id: '{{ $customer_id }}',
                 product_id: '{{ $product_id }}',
+                category_id: '{{ $category_id ?? '' }}',
+                supplier_id: '{{ $supplier_id ?? '' }}',
                 platform_id: '{{ $platform_id }}',
                 order_source: '{{ $order_source ?? "all" }}',
                 barcode: '{{ $barcode ?? ($invoice_no ?? '') }}',
@@ -2110,6 +2139,8 @@
                 endDate: '{{ $endDate }}',
                 customer_id: '{{ $customer_id }}',
                 product_id: '{{ $product_id }}',
+                category_id: '{{ $category_id ?? '' }}',
+                supplier_id: '{{ $supplier_id ?? '' }}',
                 platform_id: '{{ $platform_id }}',
                 order_source: '{{ $order_source ?? "all" }}',
                 barcode: '{{ $barcode ?? ($invoice_no ?? '') }}',
@@ -2202,6 +2233,8 @@
                 endDate: '{{ $endDate }}',
                 customer_id: '{{ $customer_id }}',
                 product_id: '{{ $product_id }}',
+                category_id: '{{ $category_id ?? '' }}',
+                supplier_id: '{{ $supplier_id ?? '' }}',
                 platform_id: '{{ $platform_id }}',
                 order_source: '{{ $order_source ?? "all" }}',
                 barcode: '{{ $barcode ?? ($invoice_no ?? '') }}',

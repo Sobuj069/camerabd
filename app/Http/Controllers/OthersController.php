@@ -61,7 +61,21 @@ class OthersController extends Controller
 
     public function getProductBySupplier($supplier_id)
     {
-        $products = Product::where('supplier_id', $supplier_id)
+        $purchaseIds = \App\Models\Purchase::where('supplier_id', $supplier_id)->pluck('id')->toArray();
+        $productIds = !empty($purchaseIds)
+            ? \App\Models\PurchaseItem::whereIn('purchase_id', $purchaseIds)->distinct()->pluck('product_id')->toArray()
+            : [];
+
+        if (\Illuminate\Support\Facades\Schema::hasColumn('products', 'supplier_id')) {
+            $directIds = Product::where('supplier_id', $supplier_id)->pluck('id')->toArray();
+            $productIds = array_values(array_unique(array_merge($productIds, $directIds)));
+        }
+
+        if (empty($productIds)) {
+            return response()->json([]);
+        }
+
+        $products = Product::whereIn('id', $productIds)
             ->with('unit.related_unit')
             ->when(env('APP_IMEI') != 'yes', function ($query) {
                 return $query->where(function($q) {

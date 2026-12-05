@@ -123,10 +123,7 @@ class InvoiceController extends Controller
         }
 
         if ($request->supplier_id) {
-            $supplierId = $request->supplier_id;
-            $query->whereHas('invoiceItems.product', function ($q) use ($supplierId) {
-                $q->where('supplier_id', $supplierId);
-            });
+            $this->applySupplierFilter($query, $request->supplier_id);
         }
 
         if ($request->imei) {
@@ -161,6 +158,49 @@ class InvoiceController extends Controller
 
 
         return view('backend.pages.invoice.index', $data, compact('latestInvoice'));
+    }
+
+    /**
+     * Filter an Invoice query by Supplier ID via Purchase / PurchaseItem / SerialNumber
+     * (products table does not have a supplier_id column).
+     */
+    protected function applySupplierFilter($query, $supplierId)
+    {
+        if (empty($supplierId)) {
+            return $query;
+        }
+
+        $purchaseIds = \App\Models\Purchase::where('supplier_id', $supplierId)
+            ->pluck('id')
+            ->toArray();
+
+        $supplierProductIds = [];
+        if (!empty($purchaseIds)) {
+            $piProductIds = PurchaseItem::whereIn('purchase_id', $purchaseIds)
+                ->distinct()
+                ->pluck('product_id')
+                ->toArray();
+            $snProductIds = SerialNumber::whereIn('purchase_id', $purchaseIds)
+                ->distinct()
+                ->pluck('product_id')
+                ->toArray();
+            $supplierProductIds = array_values(array_unique(array_merge($piProductIds, $snProductIds)));
+        }
+
+        if (\Illuminate\Support\Facades\Schema::hasColumn('products', 'supplier_id')) {
+            $directProductIds = Product::where('supplier_id', $supplierId)->pluck('id')->toArray();
+            $supplierProductIds = array_values(array_unique(array_merge($supplierProductIds, $directProductIds)));
+        }
+
+        if (empty($supplierProductIds)) {
+            $query->whereRaw('1 = 0');
+        } else {
+            $query->whereHas('invoiceItems', function ($q) use ($supplierProductIds) {
+                $q->whereIn('product_id', $supplierProductIds);
+            });
+        }
+
+        return $query;
     }
 
     /**
@@ -221,6 +261,19 @@ class InvoiceController extends Controller
             $query->whereHas('invoiceItems.product', function ($q) use ($prodId) {
                 $q->where('id', $prodId);
             });
+        }
+
+        // Category filter
+        if ($request->filled('category_id')) {
+            $categoryId = $request->category_id;
+            $query->whereHas('invoiceItems.product', function ($q) use ($categoryId) {
+                $q->where('category_id', $categoryId);
+            });
+        }
+
+        // Supplier filter
+        if ($request->filled('supplier_id')) {
+            $this->applySupplierFilter($query, $request->supplier_id);
         }
 
         // Platform / WooCommerce filter
@@ -375,9 +428,13 @@ class InvoiceController extends Controller
         $data['startDate'] = $request->startDate;
         $data['endDate'] = $request->endDate;
         $data['product_id'] = $request->product_id;
+        $data['category_id'] = $request->category_id;
+        $data['supplier_id'] = $request->supplier_id;
         $data['status'] = $request->query('status', 'all');
         $data['platform_id'] = $request->platform_id;
         $data['order_source'] = $request->input('order_source', 'all');
+        $data['allCategory'] = Category::orderBy('name', 'asc')->get();
+        $data['allSupplier'] = \App\Models\Supplier::orderBy('name', 'asc')->get();
 
         // Auto clear due for any Online invoices that are Delivered but still have pending due
         $deliveredDueInvoices = Invoice::where('sale_type', 'Online')
